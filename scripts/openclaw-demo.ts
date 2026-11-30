@@ -35,6 +35,8 @@ const names: { sandbox: string; provider: string } = (() => {
   }
 })()
 const SANDBOX = names.sandbox
+// The create in flight, if any: cleanup waits for it, or the delete could run before the sandbox exists.
+let starting: Promise<string> | undefined
 const PROVIDER = names.provider
 const PROFILE = 'providers/openclaw-anthropic.yaml'
 const NODE = '/usr/lib/openclaw/tools/node-v24.22.1/bin/node' // OpenClaw's bundled Node
@@ -139,7 +141,8 @@ async function setup() {
       { env: { ...env, ANTHROPIC_API_KEY: key }, encoding: 'utf8', input: '' })
     if (r.status !== 0) { throw new Error(`provider create: ${r.stderr.trim()}`) }
     // A name clash fails here instead of reusing someone else's sandbox.
-    await osAsync(['sandbox', 'create', '--name', SANDBOX, '--provider', PROVIDER, '--detach', '--no-tty', '--', 'sleep', 'infinity'])
+    starting = osAsync(['sandbox', 'create', '--name', SANDBOX, '--provider', PROVIDER, '--detach', '--no-tty', '--', 'sleep', 'infinity'])
+    await starting
     let ready = false
     for (let i = 0; i < 180 && !ready; i++) {
       ready = (await osAsync(['sandbox', 'list'])).split('\n').some((l) => l.startsWith(`${SANDBOX} `) && /\bReady\b/.test(l))
@@ -306,8 +309,10 @@ async function main(command: string | undefined, rest: string[]) {
     for (const signal of ['SIGINT', 'SIGTERM'] as const) {
       process.once(signal, () => {
         console.error(`\n${signal}: cleaning up`)
-        cleanup()
-        process.exit(130)
+        void (starting ?? Promise.resolve('')).catch(() => '').then(() => {
+          cleanup()
+          process.exit(130)
+        })
       })
     }
     try { await run() } finally { cleanup() }
