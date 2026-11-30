@@ -5,6 +5,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p dist/openclaw-demo
 claw() { node --import tsx --env-file=.env scripts/openclaw-demo.ts "$@"; }
+# An interactive run is still recorded: don't let this recorder's cleanup delete it.
+if [ -f dist/openclaw-demo/names.json ]; then
+  echo 'A run is still recorded in dist/openclaw-demo/names.json; run `npm run openclaw -- cleanup` first.' >&2
+  exit 1
+fi
 connector=''
 finish() {
   result=$?
@@ -13,7 +18,6 @@ finish() {
   exit "$result"
 }
 trap finish EXIT
-claw cleanup >/dev/null 2>&1 || true
 if ! XDG_CONFIG_HOME="$PWD/.openshell-separated" .bin/openshell status >/dev/null 2>&1; then
   OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-openclaw \
     node --import tsx --env-file=.env scripts/connect.ts >dist/openclaw-demo/connect.log 2>&1 &

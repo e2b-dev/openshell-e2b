@@ -15,7 +15,7 @@
 // gateway; inside the sandbox OpenClaw only sees a placeholder.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 
@@ -80,10 +80,16 @@ function osAsync(args: string[]): Promise<string> {
   })
 }
 const working = (label: string, args: string[]) => spin(label, () => osAsync(args))
-const env = { ...process.env, XDG_CONFIG_HOME: CONFIG, OPENSHELL_COLOR: 'never' }
+// The CLI talks to this checkout's gateway only: drop overrides that would point it elsewhere.
+const { OPENSHELL_GATEWAY: _gateway, OPENSHELL_GATEWAY_ENDPOINT: _endpoint, ...inherited } = process.env
+const env = { ...inherited, XDG_CONFIG_HOME: CONFIG, OPENSHELL_COLOR: 'never' }
+// True once this process has recorded its own names, so only it cleans them up.
+let claimed = false
+// Our own `openshell forward service` process, not a reused PID.
+const isForward = (pid: number) => spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout.includes('forward service')
 
 function os(args: string[], input?: string): string {
-  const r = spawnSync('.bin/openshell', args, { env, encoding: 'utf8', input: input ?? '', timeout: 600_000 })
+  const r = spawnSync('.bin/openshell', args, { env, encoding: 'utf8', input: input ?? '', timeout: 600_000, maxBuffer: 64 * 1024 * 1024 })
   if (r.status !== 0) throw new Error(`openshell ${args.join(' ')}: ${(r.stderr || r.stdout).trim()}`)
   return r.stdout
 }
@@ -128,16 +134,19 @@ const mark = (seen: number) => { mkdirSync('dist/openclaw-demo', { recursive: tr
 // --- steps --------------------------------------------------------------------
 
 async function setup() {
-  const key = /^ANTHROPIC_API_KEY=(.+)$/m.exec(readFileSync('.env', 'utf8'))?.[1]?.trim()
+  // Loaded by node --env-file (npm run openclaw), which also handles quoted values.
+  const key = process.env.ANTHROPIC_API_KEY
   assert(key, 'ANTHROPIC_API_KEY is missing from .env')
   const { version, placeholder } = await spin('creating the sandbox: supervisor VM + agent VM', async () => {
     try { os(['provider', 'profile', 'import', '-f', PROFILE, '--global']) } catch { /* already imported */ }
     // Record this run's names first, so cleanup (also from another process) finds them.
     mkdirSync('dist/openclaw-demo', { recursive: true })
-    if (existsSync(NAMES)) {
+    try {
+      writeFileSync(NAMES, JSON.stringify(names), { flag: 'wx' })
+    } catch {
       throw new Error(`an earlier run is still recorded in ${NAMES}; run \`npm run openclaw -- cleanup\` first`)
     }
-    writeFileSync(NAMES, JSON.stringify(names))
+    claimed = true
     // The key reaches the CLI through its environment, never its arguments.
     const r = spawnSync('.bin/openshell', ['provider', 'create', '--name', PROVIDER, '--type', 'openclaw-anthropic', '--from-existing'],
       { env: { ...env, ANTHROPIC_API_KEY: key }, encoding: 'utf8', input: '' })
@@ -224,6 +233,14 @@ const WEB_PORT = 18789
 const WEB_STATE = 'dist/openclaw-demo/web.json'
 
 async function web() {
+  // Already running for this sandbox: reuse it rather than start a second gateway and forward.
+  try {
+    const state = JSON.parse(readFileSync(WEB_STATE, 'utf8'))
+    if (state.sandbox === SANDBOX && isForward(state.pid)) {
+      console.log(`${c.green}●${c.reset} ${c.bold}WEB CHAT${c.reset}  http://127.0.0.1:${WEB_PORT}  ${c.dim}already running${c.reset}`)
+      return
+    }
+  } catch { /* not running */ }
   const token = randomBytes(16).toString('hex')
   await spin('starting OpenClaw web chat in the microVM', async () => {
     await osAsync(['sandbox', 'exec', '-n', SANDBOX, '--no-tty', '--', 'sh', '-c',
@@ -252,7 +269,7 @@ function cleanup() {
   // The port forward of this run's web chat, if any.
   try {
     const { pid, sandbox } = JSON.parse(readFileSync(WEB_STATE, 'utf8'))
-    if (sandbox === SANDBOX) {
+    if (sandbox === SANDBOX && isForward(pid)) {
       process.kill(pid)
     }
   } catch { /* no forward running */ }
@@ -321,12 +338,15 @@ async function main(command: string | undefined, rest: string[]) {
       process.once(signal, () => {
         console.error(`\n${signal}: cleaning up`)
         void (starting ?? Promise.resolve('')).catch(() => '').then(() => {
-          cleanup()
+          if (claimed) {
+            cleanup()
+          }
           process.exit(130)
         })
       })
     }
-    try { await run() } finally { cleanup() }
+    // Only clean up a run this process recorded: a refused second run must not erase the first.
+    try { await run() } finally { if (claimed) { cleanup() } }
   }
   else { console.error('usage: openclaw-demo.ts setup | web | ask ["<message>" | webhook] | allow <host> | audit | check | cleanup | run'); process.exitCode = 2 }
 }
