@@ -42,6 +42,8 @@ impl E2b {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            // Dropping the call must stop the helper from continuing during rollback.
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("start e2b helper: {e}"))?;
         let mut stdin = child.stdin.take().ok_or("e2b helper has no stdin")?;
@@ -132,6 +134,14 @@ impl E2b {
 
     /// Ids of the running boxes this driver instance owns (by metadata tag).
     pub async fn list_ids(&self, owner: &str) -> Result<std::collections::HashSet<String>, String> {
+        self.list_ids_matching(json!({ "openshell.ai/driver-owner": owner }))
+            .await
+    }
+
+    pub async fn list_ids_matching(
+        &self,
+        metadata: Value,
+    ) -> Result<std::collections::HashSet<String>, String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Item {
@@ -141,17 +151,21 @@ impl E2b {
         struct Listed {
             sandboxes: Vec<Item>,
         }
-        let listed: Listed = self
-            .call(
-                "list",
-                json!({ "metadata": { "openshell.ai/driver-owner": owner } }),
-            )
-            .await?;
+        let listed: Listed = self.call("list", json!({ "metadata": metadata })).await?;
         Ok(listed.sandboxes.into_iter().map(|i| i.sandbox_id).collect())
     }
 
     pub async fn kill(&self, id: &str) -> Result<(), String> {
-        let _: Value = self.call("kill", json!({ "sandboxId": id })).await?;
-        Ok(())
+        self.kill_reporting(id).await.map(|_| ())
+    }
+
+    /// Returns false if the VM was already gone.
+    pub async fn kill_reporting(&self, id: &str) -> Result<bool, String> {
+        #[derive(Deserialize)]
+        struct Killed {
+            killed: bool,
+        }
+        let killed: Killed = self.call("kill", json!({ "sandboxId": id })).await?;
+        Ok(killed.killed)
     }
 }
