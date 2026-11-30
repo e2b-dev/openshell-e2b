@@ -124,7 +124,7 @@ The recorder requires VHS, tmux, gum, FFmpeg and the Menlo font. It connects the
 
 ```bash
 npm run template:workload:openclaw   # once: worker template with OpenClaw preinstalled
-OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-openclaw npm run connect   # terminal 1
+RESTART=1 OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-openclaw npm run connect   # terminal 1
 npm run openclaw -- run              # terminal 2: scripted demo with checks, then cleanup
 npm run demo:record:openclaw         # live run → media/openclaw-demo.mp4 (+ 720p copy)
 ```
@@ -150,7 +150,7 @@ Template notes (`templates/workload-openclaw.ts`):
 - The `openclaw` wrapper sets `SQLITE_TMPDIR=/tmp`, because Landlock blocks `/var/tmp`.
 - OpenShell matches a binary rule against the process and its ancestors. A `curl` started by OpenClaw's exec tool therefore gets OpenClaw's grants. The read-only (GET only) rule is what stops it from writing.
 
-The driver reads `OPENSHELL_WORKLOAD_TEMPLATE` when it starts. If a gateway is already connected with the default template, stop it before you run the OpenClaw demo.
+The driver reads `OPENSHELL_WORKLOAD_TEMPLATE` when it starts, and `npm run connect` reuses a running driver. `RESTART=1` restarts it with the template you name, so keep it when you switch between demos.
 
 ## Build and test
 
