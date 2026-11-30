@@ -61,7 +61,15 @@ const c = { dim: '\x1b[2m', bold: '\x1b[1m', red: '\x1b[31m', green: '\x1b[32m',
 const env = { ...process.env, XDG_CONFIG_HOME: join(process.cwd(), '.openshell-separated'), OPENSHELL_COLOR: 'never' }
 
 // Resources this run created, so cleanup deletes those and nothing else.
-const owned = { sandboxes: new Set<string>(), providers: new Set<string>(), graders: new Set<Sandbox>(), starting: new Set<Promise<string>>() }
+const owned = { sandboxes: new Set<string>(), providers: new Set<string>(), graders: new Set<Sandbox>(), starting: new Set<Promise<unknown>>() }
+// Set by SIGINT/SIGTERM: every creation step checks it first, so nothing new starts
+// while cleanup runs.
+let stopping = false
+const checkStop = () => {
+  if (stopping) {
+    throw new Error('interrupted')
+  }
+}
 
 function os(args: string[], extraEnv: Record<string, string> = {}, timeoutMs = 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -266,6 +274,7 @@ type Result = Worker & {
 }
 
 async function createSandbox(sandbox: string, provider: string) {
+  checkStop()
   // Ours from the moment the create starts: an interrupt during it must still delete it.
   owned.sandboxes.add(sandbox)
   const start = os(['sandbox', 'create', '--name', sandbox, '--provider', provider, '--detach', '--no-tty', '--', 'sleep', 'infinity'], {}, 300_000)
@@ -313,6 +322,7 @@ function agentCommand(agent: Agent, issue: string) {
 // Runs the original test against the worker's source file in a fresh E2B sandbox
 // with no internet access and no keys. Only that one file comes from the worker.
 async function grade(w: Worker, source: string): Promise<boolean> {
+  checkStop()
   const grader = await Sandbox.create({ allowInternetAccess: false, timeoutMs: 300_000 })
   owned.graders.add(grader)
   try {
@@ -355,6 +365,7 @@ async function work(w: Worker, provider: string): Promise<Result> {
     log(w, `ready · ${PROFILES[w.agent].key} in the VM is a placeholder · working on ${c.bold}issues/${w.issue}.md${c.reset}`)
     live(w, `${c.green}●${c.reset} ready · ${PROFILES[w.agent].key} = ${c.dim}openshell:resolve:…${c.reset}`)
     mark(`ready_${w.n}`)
+    checkStop()
     const format = stepper(w.agent)
     const out = await osStream(['sandbox', 'exec', '-n', sandbox, '--no-tty', '--', 'sh', '-c',
       `cd ${REPO} && timeout ${AGENT_SECONDS} ${agentCommand(w.agent, w.issue)} 2>&1; echo "AGENT_EXIT=$?"`],
@@ -437,8 +448,12 @@ async function main() {
     })
     const name = `agents-${id}-${SUFFIX[agent]}`
     // The key reaches the CLI through its environment, never its arguments.
-    await os(['provider', 'create', '--name', name, '--type', p.type, '--from-existing'], { [p.key]: process.env[p.key] ?? '' })
+    checkStop()
+    // Ours from the moment the create starts; cleanup waits for it.
     owned.providers.add(name)
+    const creating = os(['provider', 'create', '--name', name, '--type', p.type, '--from-existing'], { [p.key]: process.env[p.key] ?? '' })
+    owned.starting.add(creating)
+    await creating
     providers[agent] = name
   }
 
@@ -483,9 +498,15 @@ function cleanup(): Promise<void> {
     const remove = async (args: string[], label: string) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          await os(args)
+          const out = await os(args)
+          if (process.env.AGENTS_DEBUG) {
+            console.error(`cleanup: ${args.join(' ')} → ${out.trim()}`)
+          }
           return
         } catch (e) {
+          if (process.env.AGENTS_DEBUG) {
+            console.error(`cleanup: ${args.join(' ')} → ${(e as Error).message}`)
+          }
           if (/not found/i.test((e as Error).message)) {
             return
           }
@@ -510,6 +531,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     console.error(`\n${signal}: cleaning up`)
     process.exitCode = 130
+    stopping = true
     void cleanup().finally(() => process.exit())
   })
 }
@@ -517,8 +539,10 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
 try {
   await main()
 } catch (error) {
-  console.error(`${c.red}FAIL${c.reset}: ${error instanceof Error ? error.message : String(error)}`)
-  process.exitCode = 1
+  if (!stopping) {
+    console.error(`${c.red}FAIL${c.reset}: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+  }
 } finally {
   await cleanup()
 }
