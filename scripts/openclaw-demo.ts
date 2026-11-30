@@ -15,7 +15,7 @@
 // gateway; inside the sandbox OpenClaw only sees a placeholder.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 
@@ -80,7 +80,6 @@ function osAsync(args: string[]): Promise<string> {
   })
 }
 const working = (label: string, args: string[]) => spin(label, () => osAsync(args))
-const workingInside = (label: string, cmd: string) => working(label, ['sandbox', 'exec', '-n', SANDBOX, '--no-tty', '--', 'sh', '-c', cmd])
 const env = { ...process.env, XDG_CONFIG_HOME: CONFIG, OPENSHELL_COLOR: 'never' }
 
 function os(args: string[], input?: string): string {
@@ -96,7 +95,7 @@ type Record = { t: number; allowed: boolean; line: string }
 
 function audit(): Record[] {
   const records: Record[] = []
-  for (const raw of os(['logs', SANDBOX]).split('\n')) {
+  for (const raw of os(['logs', SANDBOX, '-n', '20000']).split('\n')) {
     const t = Number(/^\[(\d+\.\d+)\]/.exec(raw)?.[1] ?? 0)
     const http = /HTTP:\w+ \[\w+\] (ALLOWED|DENIED) (\w+) (\S+)/.exec(raw)
     const net = /NET:OPEN \[\w+\] (ALLOWED|DENIED) (\S+?)\(\d+\) -> (\S+)/.exec(raw)
@@ -135,6 +134,9 @@ async function setup() {
     try { os(['provider', 'profile', 'import', '-f', PROFILE, '--global']) } catch { /* already imported */ }
     // Record this run's names first, so cleanup (also from another process) finds them.
     mkdirSync('dist/openclaw-demo', { recursive: true })
+    if (existsSync(NAMES)) {
+      throw new Error(`an earlier run is still recorded in ${NAMES}; run \`npm run openclaw -- cleanup\` first`)
+    }
     writeFileSync(NAMES, JSON.stringify(names))
     // The key reaches the CLI through its environment, never its arguments.
     const r = spawnSync('.bin/openshell', ['provider', 'create', '--name', PROVIDER, '--type', 'openclaw-anthropic', '--from-existing'],
@@ -166,7 +168,9 @@ async function setup() {
 
 async function ask(message: string) {
   console.log(`${c.blue}${c.bold}you${c.reset}       ${message}`)
-  const out = await workingInside('openclaw is working in its microVM', `cd /sandbox && timeout 300 openclaw agent exec --cwd /sandbox ${JSON.stringify(message)} 2>/dev/null`)
+  // The message is a separate argument ("$1"), so the shell never expands anything in it.
+  const out = await working('openclaw is working in its microVM', ['sandbox', 'exec', '-n', SANDBOX, '--no-tty', '--', 'sh', '-c',
+    'cd /sandbox && timeout 300 openclaw agent exec --cwd /sandbox "$1" 2>/dev/null', 'sh', message])
   const lines = out.split('\n').filter((l) => l.trim() && !l.startsWith('[') && !l.startsWith('```') && !l.includes('EXTERNAL_UNTRUSTED_CONTENT'))
   const reply = lines.slice(0, 3).map((l, i) => (i ? '          ' : '') + l.trim()).join('\n')
   console.log(`${c.yellow}${c.bold}openclaw${c.reset}  ${reply}`)
@@ -229,7 +233,7 @@ async function web() {
     const forward = spawn('.bin/openshell', ['forward', 'service', '--target-port', String(WEB_PORT), '--local', `127.0.0.1:${WEB_PORT}`, SANDBOX],
       { env, detached: true, stdio: ['ignore', log, log] })
     forward.unref()
-    writeFileSync(WEB_STATE, JSON.stringify({ pid: forward.pid, url: `http://127.0.0.1:${WEB_PORT}/#token=${token}` }))
+    writeFileSync(WEB_STATE, JSON.stringify({ pid: forward.pid, sandbox: SANDBOX, url: `http://127.0.0.1:${WEB_PORT}/#token=${token}` }))
     for (let i = 0; i < 30; i++) {
       try { if ((await fetch(`http://127.0.0.1:${WEB_PORT}/`)).ok) { return } } catch { /* not yet */ }
       await new Promise((r) => setTimeout(r, 500))
@@ -241,11 +245,18 @@ async function web() {
 
 // Deletes this run's sandbox and provider (the names in NAMES), and nothing else.
 function cleanup() {
-  try { process.kill(JSON.parse(readFileSync(WEB_STATE, 'utf8')).pid) } catch { /* no forward running */ }
   if (!SANDBOX) {
     console.log('nothing to clean up')
     return
   }
+  // The port forward of this run's web chat, if any.
+  try {
+    const { pid, sandbox } = JSON.parse(readFileSync(WEB_STATE, 'utf8'))
+    if (sandbox === SANDBOX) {
+      process.kill(pid)
+    }
+  } catch { /* no forward running */ }
+  rmSync(WEB_STATE, { force: true })
   const left: string[] = []
   for (const args of [['sandbox', 'delete', SANDBOX], ['provider', 'delete', PROVIDER]]) {
     try {
