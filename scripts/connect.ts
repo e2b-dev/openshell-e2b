@@ -1,26 +1,5 @@
-// connect.ts: bring up (or reconnect to) the OpenShell control plane on E2B
-// and link your laptop's `openshell` CLI to it. One command:
-//
-//   npm run connect              reuse the control box in .control-separated-id, or create one
-//   npm run connect -- --new     always create a fresh control box
-//
-//   laptop                                         E2B control sandbox (private, openshell-control-separated template)
-//   ┌───────────────────────────┐                  ┌──────────────────────────────────────────────┐
-//   │ openshell CLI             │                  │  wstunnel server :9000 (secret path only)     │
-//   │   → https://127.0.0.1:17691                  │     → 127.0.0.1:17670 openshell-gateway        │
-//   │ wstunnel client :17691 ═══╪══ wss:// ════════╪══►        ↕ unix socket                       │
-//   │   + e2b-traffic-access-token header          │     openshell-driver-e2b → E2B API (task pairs) │
-//   └───────────────────────────┘                  └──────────────────────────────────────────────┘
-//
-// Layers of protection (defence in depth; the inner mTLS is what protects the session):
-//   1. E2B rejects requests without the sandbox's traffic access token
-//   2. wstunnel only accepts our random path and only forwards to the gateway port
-//   3. the tunnel client verifies E2B's TLS certificate (otherwise 1 and 2 could be intercepted)
-//   4. inside the tunnel, the CLI and gateway speak mutual TLS end to end
-//
-// Keeps running (it holds the tunnel open). Ctrl-C to stop; the control box keeps running.
-// Note: on a team with a 1-hour sandbox cap the control box dies an hour after creation;
-// run `npm run connect -- --new` shortly before a demo.
+// Start or reconnect to the shared E2B control VM and link the local CLI to its gateway.
+// This process holds the laptop tunnel open after the authenticated status check.
 import { randomBytes } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -78,10 +57,6 @@ async function main() {
   const token = sbx.trafficAccessToken
   if (!token) throw new Error('control box is public; it must be private')
 
-  // One-time setup per box, each piece checked on its own so a half-finished
-  // earlier run is completed rather than skipped: PKI (CA, server + client
-  // certs, JWT signing key), gateway config, and the E2B API key for the
-  // driver (0600, this box only).
   const exists = async (path: string) =>
     (await sbx.commands.run(`test -f ${path} && echo yes || echo no`)).stdout.trim() === 'yes'
   await sbx.commands.run(`mkdir -p ${STATE}/run && chmod 700 ${STATE}`)
@@ -131,9 +106,7 @@ async function main() {
     log('control box: driver credentials written')
   }
 
-  // Long-running programs: each is its own E2B background command, tracked by
-  // a PID file (matching by name is fragile: a script mentioning "wstunnel
-  // server" matches `pkill -f "wstunnel server"` too).
+  // A name search can match the shell that started a daemon. Track its PID instead.
   const daemon = async (name: string, cmd: string, restart = false, ready?: string) => {
     const alive = await sbx.commands.run(
       `test -f ${STATE}/run/${name}.pid && kill -0 $(cat ${STATE}/run/${name}.pid) 2>/dev/null && echo yes || echo no`,
@@ -150,8 +123,7 @@ async function main() {
         { timeoutMs: 30_000 },
       ).catch(() => { throw new Error(`${name}: old process did not exit within 20 s`) })
     }
-    // timeoutMs: 0 matters. The SDK's default is 60 s even for background
-    // commands, so without it E2B kills the gateway after one minute.
+    // Disable the command deadline so the daemon can outlive this connection.
     const handle = await sbx.commands.run(
       `cd ${STATE} && echo $$ > run/${name}.pid && exec ${cmd} > ${name}.log 2>&1`,
       { background: true, timeoutMs: 0 },
@@ -172,8 +144,7 @@ async function main() {
       { timeoutMs: 40_000 },
     ).catch(() => { throw new Error(`${name}: not up; see ${STATE}/${name}.log in the control VM`) })
   }
-  // Persist the transport path: reconnecting a laptop must not invalidate
-  // the gateway channel of existing task supervisors.
+  // Existing supervisors keep using this path when the laptop reconnects.
   const pathFile = `${STATE}/gateway-path`
   const pathSecret = (await exists(pathFile))
     ? (await sbx.files.read(pathFile)).trim()
@@ -206,7 +177,6 @@ async function main() {
     await chmod(`${mtls}/${local}`, 0o600)
   }
 
-  // Register the gateway with the isolated CLI config, unless it already is.
   const cli = (args: string[]) =>
     execFileSync('.bin/openshell', args, { env: { ...process.env, XDG_CONFIG_HOME: CONFIG }, encoding: 'utf8' })
   const registered = cli(['gateway', 'list']).split('\n').some((line) => line.replace('*', '').trim().startsWith(`${GATEWAY_NAME} `))
@@ -215,8 +185,7 @@ async function main() {
     log(`CLI: registered gateway '${GATEWAY_NAME}'`)
   }
 
-  // Open the tunnel on the laptop. 10 s heartbeat: spike A showed E2B's
-  // proxy drops connections that stay silent for about a minute.
+  // Heartbeats keep the proxy connection open when the CLI is idle.
   const client = spawn(`${process.cwd()}/.bin/wstunnel`, [
     'client', '-L', `tcp://127.0.0.1:${LOCAL_PORT}:127.0.0.1:${GATEWAY_PORT}`,
     '--http-upgrade-path-prefix', pathSecret,
@@ -230,7 +199,6 @@ async function main() {
     // wstunnel expects a boolean, while many terminal tools set NO_COLOR=1.
     env: { ...process.env, NO_COLOR: 'true' },
   })
-  // Surface tunnel errors (bind failures, auth rejections) instead of hiding them.
   client.stderr?.on('data', (d) => {
     const line = String(d).trim()
     if (/error|failed|denied|refused|in use/i.test(line)) log('tunnel client:', line.slice(0, 300))
@@ -245,6 +213,7 @@ async function main() {
   let status = ''
   for (let i = 0; i < 30; i++) {
     try {
+      // Ignore inherited gateway settings so the probe authenticates through this tunnel.
       const { OPENSHELL_GATEWAY: _g, OPENSHELL_GATEWAY_ENDPOINT: _e, ...env } = process.env
       status = execFileSync('.bin/openshell', [
         '--gateway', GATEWAY_NAME, '--gateway-endpoint', `https://127.0.0.1:${LOCAL_PORT}`, 'status',

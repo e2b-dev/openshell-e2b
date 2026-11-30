@@ -1,24 +1,5 @@
-//! openshell-driver-e2b: an external `OpenShell` compute driver backed by E2B sandboxes.
-//!
-//! HOW IT FITS
-//! -----------
-//! `OpenShell`'s gateway is the "boss": it owns users, policies and sandbox
-//! records, but it cannot create machines by itself. For that it talks to a
-//! *compute driver*. NVIDIA ships drivers for Docker, Podman, Kubernetes and
-//! VMs. This program is a driver for E2B.
-//!
-//!   openshell-gateway  ──(gRPC over a Unix socket)──►  openshell-driver-e2b  ──►  E2B API
-//!        NVIDIA                                              ours
-//!
-//! The gateway selects the driver in `gateway.toml`
-//! and connects to the socket this program creates.
-//!
-//! WHY A UNIX SOCKET
-//! -----------------
-//! A Unix socket is a file that two programs on the same machine use to talk.
-//! It never touches the network, and file permissions decide who may connect.
-//! NVIDIA's helper `bind_private` creates it readable only by our own user,
-//! and `SameUidUnixIncoming` rejects any process running as a different user.
+//! Run the E2B compute driver alongside the gateway in the control VM.
+//! The gateway calls it over a private Unix socket restricted to the driver's UID.
 
 mod boundary;
 mod e2b;
@@ -54,15 +35,16 @@ struct Args {
     #[arg(long, env = "OPENSHELL_E2B_OWNER", default_value = "openshell-e2b")]
     owner: String,
 
-    /// Where the E2B helper script lives, and the node binary to run it.
+    /// TypeScript helper that handles E2B SDK calls.
     #[arg(long, env = "OPENSHELL_E2B_HELPER")]
     helper: PathBuf,
     #[arg(long, env = "OPENSHELL_E2B_NODE", default_value = "node")]
     node: PathBuf,
 
-    /// Dedicated per-task supervisor template and authenticated gateway tunnel.
+    /// Image for the supervisor half of each task.
     #[arg(long, default_value = "openshell-supervisor-separated")]
     supervisor_template: String,
+    /// JSON file with the gateway tunnel host, token and secret path.
     #[arg(long)]
     gateway_tunnel: PathBuf,
 
@@ -72,6 +54,7 @@ struct Args {
         default_value = "https://127.0.0.1:17670"
     )]
     gateway_endpoint: String,
+    /// CA that supervisors use to verify the gateway through the tunnel.
     #[arg(long, env = "OPENSHELL_E2B_GATEWAY_CA")]
     gateway_ca: PathBuf,
 
@@ -87,8 +70,6 @@ struct Args {
     log_level: String,
 }
 
-// `#[tokio::main]` starts an async runtime: the driver handles many requests
-// at once (the gateway keeps a watch stream open while also calling create).
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -100,10 +81,6 @@ async fn main() -> Result<()> {
     lifecycle::private_dir(&args.state_dir).map_err(|e| miette::miette!(e))?;
     info!(socket = %args.bind_socket.display(), template = %args.template, owner = %args.owner, "starting E2B compute driver");
 
-    // Serve NVIDIA's ComputeDriver gRPC interface (defined in their
-    // compute_driver.proto) with our implementation in service.rs.
-    // Runs until SIGINT or SIGTERM. On either, the server stops and the
-    // shutdown kills both members of every tracked task pair.
     let config = lifecycle::Config {
         template: args.template,
         e2b: e2b::E2b {
@@ -117,8 +94,7 @@ async fn main() -> Result<()> {
         owner: args.owner,
     };
 
-    // In-memory demo state cannot adopt old sessions. Reap only this control
-    // plane's task VMs on restart; metadata prevents touching another gateway.
+    // Session state is in memory. Reap leftover VMs with this driver's owner tag.
     for id in config
         .e2b
         .list_ids(&config.owner)

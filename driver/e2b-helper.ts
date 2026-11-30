@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Run one E2B SDK operation for the Rust driver in the control VM.
+// Rust sends JSON on stdin and expects a single JSON reply on stdout.
 import { Sandbox, CommandExitError } from 'e2b'
 
 const TUNNEL_PORT = 9000
@@ -18,6 +20,7 @@ const ops: Record<string, (req: any) => Promise<object>> = {
       metadata,
       timeoutMs,
       allowInternetAccess: allowInternetAccess === true,
+      // E2B requires a traffic token even when a caller knows the VM's hostname.
       network: { allowPublicTraffic: false },
     }
     const sbx = await Sandbox.create(template, options)
@@ -51,6 +54,7 @@ const ops: Record<string, (req: any) => Promise<object>> = {
       const r = await sbx.commands.run(cmd, { user, timeoutMs })
       return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr }
     } catch (e) {
+      // A remote command failure is a run result. Rust decides whether to propagate it.
       if (e instanceof CommandExitError) {
         return { exitCode: e.exitCode, stdout: e.stdout, stderr: e.stderr }
       }

@@ -1,4 +1,6 @@
-//! The supervisor opens the reverse tunnel so the worker can dial its control socket without egress.
+//! Create and tear down one supervisor VM and one worker VM per task.
+//! The supervisor opens a reverse tunnel to the worker. The runtime reaches
+//! the supervisor through a local socket even with internet access disabled.
 
 use crate::boundary::{self, E2bBoundarySpec};
 use crate::e2b::E2b;
@@ -15,36 +17,41 @@ use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
 
+// These UIDs must match the accounts in the worker template.
 const WORKLOAD_UID: u32 = 1500;
 const TUNNEL_UID: u32 = 1501;
+// E2B routes the worker's private tunnel hostname to this guest port.
 const TUNNEL_PORT: u16 = 9000;
 const DIR: &str = "/run/openshell-task";
 const TUNNEL_DIR: &str = "/run/openshell-tunnel";
 
-/// Everything the driver needs to know about its surroundings.
+/// Control-plane settings shared across task launches.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Worker template used to resolve the workload identity.
     pub template: String,
     pub e2b: E2b,
     pub supervisor_template: String,
+    /// File containing the private gateway tunnel address and credentials.
     pub gateway_tunnel: PathBuf,
     pub gateway_endpoint: String,
     /// Supervisors verify the gateway with this CA and authenticate with a launch JWT.
     pub gateway_ca: PathBuf,
+    /// Metadata value that scopes VM discovery and cleanup to this driver.
     pub owner: String,
 }
 
 /// Both microVMs belong to exactly one `OpenShell` sandbox.
 pub struct Running {
     pub sandbox: DriverSandbox,
+    /// Worker VM ID reported to the gateway as the runtime identity.
     pub e2b_id: String,
     pub supervisor_id: String,
-    /// A delete is in progress; the record stays visible until E2B confirms.
+    /// Keep the record visible until both VM deletions succeed.
     pub deleting: bool,
 }
 
-/// Why a create failed, and the E2B box it could not roll back (if any), so
-/// the caller can keep retrying that kill instead of losing track of it.
+/// A provisioning failure and any VMs that still need cleanup.
 pub struct CreateError {
     pub message: String,
     pub leaked_boxes: Vec<String>,
@@ -59,8 +66,7 @@ impl From<String> for CreateError {
     }
 }
 
-/// Flip Ready to False with a reason. Returns true if anything changed, so the
-/// caller only announces real transitions (not the same problem every 5 s).
+/// Mark the sandbox unready. Repeated reports with the same reason return false.
 pub fn mark_not_ready(running: &mut Running, reason: &str, message: &str) -> bool {
     let already = running
         .sandbox
@@ -145,8 +151,7 @@ pub async fn create(cfg: &Config, sandbox: &DriverSandbox) -> Result<Running, Cr
         .as_ref()
         .ok_or_else(|| String::from("sandbox spec is required"))?;
 
-    // 1. The gateway's launch authentication: JWTs for the supervisor, and the
-    //    session id + gateway public keys for the sandbox.
+    // Validate launch credentials before allocating either VM.
     let auth: SandboxLaunchAuthentication = serde_json::from_slice(&spec.launch_authentication)
         .map_err(|e| format!("decode launch authentication: {e}"))?;
     auth.validate()
@@ -163,7 +168,6 @@ pub async fn create(cfg: &Config, sandbox: &DriverSandbox) -> Result<Running, Cr
             "openshell.ai/role": role,
         })
     };
-    // Create B first, then A. Every failure rolls back everything allocated.
     let worker = cfg
         .e2b
         .create(&cfg.template, metadata("worker"), false)
@@ -231,8 +235,7 @@ async fn provision_and_start(
 ) -> Result<(), String> {
     let e2b_id = boxed.sandbox_id.as_str();
 
-    // 3. Build the fence now (idempotent; launch-sandbox.sh checks it again)
-    //    and read back what's inside it. That observation is our evidence.
+    // Read the live interface list for the evidence. The launcher checks it again before exec.
     let fence = cfg
         .e2b
         .run_ok(e2b_id, "ip netns add os 2>/dev/null; ip -n os link set lo up && ip -n os -o link show | awk -F': ' '{print $2}'", "root")
@@ -248,7 +251,6 @@ async fn provision_and_start(
         ));
     }
 
-    // 4. This session's TLS identity + both papers, via NVIDIA's functions.
     let tls = generate_sandbox_tls_material(session_id).map_err(|e| e.to_string())?;
     let verification_keys = auth
         .verification_keys
@@ -291,7 +293,6 @@ async fn provision_and_start(
     .provision()
     .map_err(|e| e.to_string())?;
 
-    // 5. Write the agent side's papers, readable only by uid 1500.
     let bootstrap = papers.boundary_config.encode().map_err(|e| e.to_string())?;
     for (path, bytes) in [
         (boundary::BOOTSTRAP_PATH, bootstrap.as_slice()),
@@ -313,7 +314,6 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 6. Start OpenShell's runtime inside the fence (see launch-sandbox.sh).
     cfg.e2b
         .run_background(
             e2b_id,
@@ -322,7 +322,7 @@ async fn provision_and_start(
         )
         .await?;
 
-    // UID 1501 prevents the workload from editing the live tunnel rules or signaling the server.
+    // Root owns the live rules. A separate tunnel UID keeps the workload from signaling the server.
     let path_secret = random_hex(16);
     let rules = tunnel_rules(&path_secret);
     cfg.e2b
@@ -370,7 +370,7 @@ async fn provision_and_start(
         )
         .await?;
 
-    // All task-specific supervisor state is written into A, never the control VM.
+    // Only the supervisor needs the launch JWT and the credentials for both tunnels.
     let supervisor_id = &supervisor_box.sandbox_id;
     cfg.e2b
         .run_ok(
@@ -464,6 +464,7 @@ async fn provision_and_start(
     Ok(())
 }
 
+/// Permit a reverse Unix tunnel only for this task's secret path and control socket.
 fn tunnel_rules(path_secret: &str) -> String {
     let socket = boundary::CONTROL_SOCKET_PATH.replace('.', "\\.");
     [
@@ -481,8 +482,7 @@ fn tunnel_rules(path_secret: &str) -> String {
     .join("\n")
 }
 
-/// User environment for the agent, minus names `OpenShell` reserves for itself
-/// (same protected list as NVIDIA's Docker driver).
+/// Filter reserved names before handing the environment to the workload.
 fn child_environment(sandbox: &DriverSandbox) -> HashMap<String, String> {
     let mut vars = sandbox
         .spec
