@@ -8,13 +8,10 @@ use openshell_core::proto::compute::v1::{
 use std::time::Duration;
 use tracing::{info, warn};
 
-/// Retry every leaked-set entry once. An entry goes when its cleanup works,
-/// except a sweep key, which stays until its grace period has passed.
 pub async fn retry_leaked(shared: &Shared) {
     let leaked: Vec<_> = shared.leaked.lock().await.keys().cloned().collect();
     for key in leaked {
-        // A sweep that started before the deadline may have listed E2B too
-        // early; only a clean sweep that started after it ends the grace.
+        // Only clear the key if a successful sweep started at or after the deadline.
         let started = std::time::Instant::now();
         if lifecycle::retry_cleanup(&shared.cfg, &key).await.is_err() {
             continue;

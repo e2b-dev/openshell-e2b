@@ -1,33 +1,5 @@
-//! The two launch descriptors for one sandbox, built with NVIDIA's own types.
-//!
-//! This module owns the paired `BoundaryConfig` and `SandboxRuntimeDescriptor`
-//! and the fence evidence they share; `provision()` is their single point of
-//! construction. Other upstream types are used elsewhere too: `lifecycle.rs`
-//! decodes the launch authentication, generates the session TLS material,
-//! resolves the workload identity and sets the supervisor environment, and
-//! `service.rs`, `health.rs` and `main.rs` use the compute-driver protocol
-//! types. Expect a breaking upstream release (0.2.0) to touch all of them.
-//!
-//! Modeled on NVIDIA's Docker driver (`crates/openshell-driver-docker/src/isolation.rs`,
-//! Apache-2.0). Same shape, different evidence: Docker proves "the workload
-//! container has network mode none"; we prove "the fenced network namespace in
-//! the worker VM contains only loopback, and E2B denies the VM all egress".
-//!
-//!                     E2bBoundarySpec (inputs, one sandbox, one generation)
-//!                                       │  .provision()
-//!               ┌───────────────────────┴───────────────────────┐
-//!               ▼                                               ▼
-//!      BoundaryConfig → bootstrap.json             SandboxRuntimeDescriptor → runtime-descriptor.json
-//!      read by openshell-sandbox (worker VM B)     read by openshell-supervisor (supervisor VM A)
-//!      "dial control.sock, serve TLS with          "listen on 127.0.0.1:17000, accept only
-//!       this cert, trust this gateway's keys"       this session's TLS identity"
-//!
-//! Both come from the same inputs in one call, so they cannot disagree.
-//!
-//! Connection direction (upstream #4656): the worker's runtime dials the
-//! supervisor. In B, `control.sock` is the listening end of a reverse
-//! wstunnel that the supervisor VM opened. The network connection still goes
-//! from A to B, so B needs no outbound network at all.
+//! Build the worker bootstrap and supervisor descriptor for one session.
+//! Both carry the same worker identity, resource claims and fence evidence.
 
 use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{CredentialEpoch, SessionRotation};
@@ -43,31 +15,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// Paths inside the worker VM (created by the workload template).
 pub const BOOTSTRAP_PATH: &str = "/.openshell/channel/sandbox/bootstrap.json";
-/// The worker's tunnel server (uid 1501) listens here; the runtime (uid 1500)
-/// dials it. Its own directory, separate from the runtime's private files.
+/// The worker runtime dials this local socket. The reverse tunnel forwards it to the supervisor.
 pub const CONTROL_SOCKET_PATH: &str = "/.openshell/channel/control/control.sock";
 pub const SERVER_CERT_PATH: &str = "/.openshell/channel/sandbox/server.crt";
 pub const SERVER_KEY_PATH: &str = "/.openshell/channel/sandbox/server.key";
 
-/// Where the supervisor in VM A listens for the worker's runtime.
+/// Supervisor loopback endpoint for connections forwarded from the worker socket.
 pub const SUPERVISOR_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 17000);
 
-/// What the driver observed about the worker's fence. Hashed into the
-/// descriptors, so both sides are bound to the same observation.
 #[derive(Serialize)]
 struct E2bFenceEvidence<'a> {
     e2b_sandbox_id: &'a str,
     network_namespace: &'static str,
     fenced_interfaces: &'a [String],
-    /// E2B created the worker with `allowInternetAccess: false`.
     host_egress_denied: bool,
 }
 
 impl E2bFenceEvidence<'_> {
-    /// Refuse to produce evidence unless every fact holds.
     fn project(&self, generation: &str) -> Result<ProvisioningEvidence, BackendError> {
         if self.e2b_sandbox_id.is_empty()
             || self.fenced_interfaces != ["lo"]
@@ -85,6 +51,7 @@ impl E2bFenceEvidence<'_> {
     }
 }
 
+/// Inputs for one worker and one launch generation.
 pub struct E2bBoundarySpec {
     pub boundary_id: String,
     pub generation: String,
@@ -95,14 +62,18 @@ pub struct E2bBoundarySpec {
     pub verification_keys: Vec<GatewayVerificationKey>,
     pub e2b_sandbox_id: String,
     pub template: String,
+    /// Interfaces observed inside the worker runtime's network namespace.
     pub fenced_interfaces: Vec<String>,
-    /// The worker was created with E2B internet access off.
+    /// Whether the worker was created with E2B internet access disabled.
     pub host_egress_denied: bool,
+    /// Trust anchor and server name the supervisor uses to verify the worker.
     pub supervisor_tls: SandboxTlsClientConfig,
     pub workload_identity: ResolvedWorkloadIdentity,
+    /// Environment passed to the workload after reserved names are removed.
     pub child_env: HashMap<String, String>,
 }
 
+/// Matching launch documents installed on opposite sides of the tunnel.
 pub struct Provisioned {
     pub boundary_config: BoundaryConfig,
     pub runtime_descriptor: SandboxRuntimeDescriptor,
@@ -110,7 +81,6 @@ pub struct Provisioned {
 
 impl E2bBoundarySpec {
     pub fn provision(self) -> Result<Provisioned, BackendError> {
-        // Resource claims pin both descriptors to this exact VM and template.
         let resource_claims = BTreeMap::from([
             ("e2b.sandbox_id".to_string(), self.e2b_sandbox_id.clone()),
             ("e2b.template".to_string(), self.template.clone()),

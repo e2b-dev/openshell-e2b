@@ -1,10 +1,5 @@
-//! Thin client for E2B: runs `node e2b-helper.ts <op>` with a JSON request.
-//!
-//!   Rust (this file) ──JSON on stdin──► e2b-helper.ts ──E2B SDK──► E2B
-//!                    ◄─JSON on stdout──
-//!
-//! The helper uses E2B's official JS SDK, so this file only has to shuttle JSON.
-//! Every call is a fresh short-lived Node process: simple and stateless.
+//! Run one Node helper process per E2B operation.
+//! Each call sends JSON on stdin and reads one JSON reply from stdout.
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -18,6 +13,7 @@ pub struct E2b {
     pub helper: PathBuf,
 }
 
+/// Connection details and creation settings returned by the helper.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Created {
@@ -26,7 +22,7 @@ pub struct Created {
     pub traffic_access_token: String,
     /// Public hostname for port 9000, e.g. `9000-<id>.e2b.app`.
     pub host9000: String,
-    /// The `allowInternetAccess` value E2B received for this VM.
+    /// Egress option sent at creation. The driver uses it as fence evidence.
     pub allow_internet_access: bool,
 }
 
@@ -46,8 +42,7 @@ impl E2b {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            // A cancelled call (dropped future) must not leave its node
-            // process running against VMs that are being rolled back.
+            // Dropping the call must stop the helper from continuing during rollback.
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("start e2b helper: {e}"))?;
@@ -143,7 +138,6 @@ impl E2b {
             .await
     }
 
-    /// Ids of the running boxes whose metadata contains every given pair.
     pub async fn list_ids_matching(
         &self,
         metadata: Value,
@@ -165,8 +159,7 @@ impl E2b {
         self.kill_reporting(id).await.map(|_| ())
     }
 
-    /// Kill a box; `Ok(true)` when E2B removed one, `Ok(false)` when it was
-    /// already gone.
+    /// Returns false if the VM was already gone.
     pub async fn kill_reporting(&self, id: &str) -> Result<bool, String> {
         #[derive(Deserialize)]
         struct Killed {

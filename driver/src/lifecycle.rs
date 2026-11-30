@@ -1,13 +1,6 @@
-//! One task = a supervisor microVM (A) plus a worker microVM (B).
-//!
-//! The shared gateway and this driver own both lifecycles; no task process runs
-//! in the control VM. E2B denies B all egress outside the guest. `OpenShell`
-//! keeps its runtime fence and session-authenticated channel inside that.
-//!
-//!   A: supervisor ── listens 127.0.0.1:17000 ◄── wstunnel client ══ wss ══╗
-//!      wstunnel client ══ wss ══► control VM :9000 → gateway             ║
-//!   B: wstunnel server :9000 (reverse, one Unix socket only) ◄════════════╝
-//!      └─ control.sock ◄── openshell-sandbox dials (runtime-initiated)
+//! Create and tear down one supervisor VM and one worker VM per task.
+//! The supervisor opens a reverse tunnel to the worker. The runtime reaches
+//! the supervisor through a local socket even with internet access disabled.
 
 use crate::boundary::{self, E2bBoundarySpec};
 use crate::e2b::E2b;
@@ -25,49 +18,46 @@ use tokio::sync::watch;
 
 use tracing::{info, warn};
 
+// These UIDs must match the accounts in the worker template.
 const WORKLOAD_UID: u32 = 1500;
-/// The worker's tunnel server runs as its own user (workload template).
 const TUNNEL_UID: u32 = 1501;
-/// Port inside the worker VM that E2B's proxy exposes (tunnel server).
+// E2B routes the worker's private tunnel hostname to this guest port.
 const TUNNEL_PORT: u16 = 9000;
-/// Task state in the supervisor VM.
 const DIR: &str = "/run/openshell-task";
-/// Tunnel server state in the worker VM: rules and log. Root-owned; the
-/// tunnel user can only read the rules, the workload user cannot see either.
 const TUNNEL_DIR: &str = "/run/openshell-tunnel";
 
-/// Everything the driver needs to know about its surroundings.
+/// Control-plane settings shared across task launches.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Worker template used to resolve the workload identity.
     pub template: String,
     pub e2b: E2b,
     pub supervisor_template: String,
+    /// File containing the private gateway tunnel address and credentials.
     pub gateway_tunnel: PathBuf,
     pub gateway_endpoint: String,
-    /// CA that signed the gateway's server certificate. Supervisors verify the
-    /// gateway with it and authenticate with their own launch JWT; they hold
-    /// no client certificate.
+    /// Supervisors verify the gateway with this CA and authenticate with a launch JWT.
     pub gateway_ca: PathBuf,
+    /// Metadata value that scopes VM discovery and cleanup to this driver.
     pub owner: String,
 }
 
 /// Both microVMs belong to exactly one `OpenShell` sandbox.
 pub struct Running {
     pub sandbox: DriverSandbox,
+    /// Worker VM ID reported to the gateway as the runtime identity.
     pub e2b_id: String,
     pub supervisor_id: String,
-    /// A delete is in progress; the record stays visible until E2B confirms.
+    /// Keep the record visible until both VM deletions succeed.
     pub deleting: bool,
 }
 
-/// Why a create failed, and what its rollback left: boxes it could not kill
-/// (the caller keeps retrying those), how many it did remove, and whether
-/// VMs that only E2B knows about may still exist (a create call failed after
-/// E2B may have allocated the VM).
+/// A provisioning failure and any VMs that still need cleanup.
 pub struct CreateError {
     pub message: String,
     pub leaked_boxes: Vec<String>,
     pub removed: usize,
+    /// A VM may still appear under this sandbox tag.
     pub sweep_pending: bool,
 }
 
@@ -82,9 +72,7 @@ impl From<String> for CreateError {
     }
 }
 
-/// VM ids a create owns, recorded the moment E2B returns each one. Shared
-/// with the driver task that awaits the create, so a panic mid-create still
-/// leaves a list of what to roll back.
+/// Keep returned VM IDs available for rollback if provisioning panics.
 #[derive(Clone, Default)]
 pub struct Allocations(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -95,7 +83,6 @@ impl Allocations {
         }
     }
 
-    /// Ids recorded so far (a poisoned lock still yields its contents).
     pub fn snapshot(&self) -> Vec<String> {
         match self.0.lock() {
             Ok(ids) => ids.clone(),
@@ -104,19 +91,17 @@ impl Allocations {
     }
 }
 
-/// Leaked-set key for "VMs of this sandbox may exist that we have no id for".
+/// Marks cleanup by sandbox tag when the VM ID is unknown.
 const SWEEP_PREFIX: &str = "sweep:";
 
-/// How long after a failed E2B create the driver keeps sweeping for VMs that
-/// E2B may still finish creating (a timed-out or lost reply).
+/// Allow time for E2B to finish an allocation after its create call fails.
 pub const SWEEP_GRACE: std::time::Duration = std::time::Duration::from_mins(3);
 
 pub fn sweep_key(sandbox_id: &str) -> String {
     format!("{SWEEP_PREFIX}{sandbox_id}")
 }
 
-/// Kill every VM this driver tagged with `sandbox_id`. Returns how many E2B
-/// removed; an error means the lookup or a kill failed and must be retried.
+/// Match both tags so cleanup stays within this driver and sandbox.
 pub async fn sweep(cfg: &Config, sandbox_id: &str) -> Result<usize, String> {
     let ids = cfg
         .e2b
@@ -134,7 +119,6 @@ pub async fn sweep(cfg: &Config, sandbox_id: &str) -> Result<usize, String> {
     Ok(removed)
 }
 
-/// Retry one leaked-set entry: a VM id, or a sweep key.
 pub async fn retry_cleanup(cfg: &Config, key: &str) -> Result<(), String> {
     match key.strip_prefix(SWEEP_PREFIX) {
         Some(sandbox_id) => sweep(cfg, sandbox_id).await.map(|_| ()),
@@ -142,8 +126,7 @@ pub async fn retry_cleanup(cfg: &Config, key: &str) -> Result<(), String> {
     }
 }
 
-/// Flip Ready to False with a reason. Returns true if anything changed, so the
-/// caller only announces real transitions (not the same problem every 5 s).
+/// Mark the sandbox unready. Repeated reports with the same reason return false.
 pub fn mark_not_ready(running: &mut Running, reason: &str, message: &str) -> bool {
     let already = running
         .sandbox
@@ -222,8 +205,6 @@ pub fn private_dir(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Create and start one task pair. `cancel` (delete or shutdown) stops it at
-/// the next step and rolls back whatever it allocated.
 pub async fn create(
     cfg: &Config,
     sandbox: &DriverSandbox,
@@ -235,8 +216,7 @@ pub async fn create(
         .as_ref()
         .ok_or_else(|| String::from("sandbox spec is required"))?;
 
-    // 1. The gateway's launch authentication: JWTs for the supervisor, and the
-    //    session id + gateway public keys for the sandbox.
+    // Validate launch credentials before allocating either VM.
     let auth: SandboxLaunchAuthentication = serde_json::from_slice(&spec.launch_authentication)
         .map_err(|e| format!("decode launch authentication: {e}"))?;
     auth.validate()
@@ -295,9 +275,7 @@ pub async fn create(
 
 const CANCELLED: &str = "create cancelled (sandbox deleted or driver stopping)";
 
-/// Create B first, then A. A failure or a cancel after either create kills
-/// what exists. An E2B create already in flight is never abandoned: its VM
-/// id would be lost.
+/// Await each create reply before honoring cancellation so rollback has the VM ID.
 async fn allocate_pair(
     cfg: &Config,
     sandbox_id: &str,
@@ -305,7 +283,6 @@ async fn allocate_pair(
     cancel: watch::Receiver<bool>,
     allocations: &Allocations,
 ) -> Result<(crate::e2b::Created, crate::e2b::Created), CreateError> {
-    // Already cancelled (e.g. shutdown began): allocate nothing.
     if *cancel.borrow() {
         return Err(CANCELLED.to_owned().into());
     }
@@ -335,10 +312,7 @@ async fn allocate_pair(
     Ok((worker, supervisor))
 }
 
-/// An E2B create call failed. E2B may still have allocated the VM (a lost or
-/// malformed reply), or may still be creating it (a timed-out reply). Remove
-/// the known ids and anything already tagged with this sandbox now, and keep
-/// the sweep pending: the health loop repeats it until `SWEEP_GRACE` passes.
+/// A failed reply can hide an allocation. Sweep now and retry for late arrivals.
 async fn after_failed_create(
     cfg: &Config,
     sandbox_id: &str,
@@ -356,8 +330,7 @@ async fn after_failed_create(
     error
 }
 
-/// Run `work` until it finishes or `cancel` fires. On an error or a cancel,
-/// kill `ids`. Dropping `work` mid-way is safe: every VM it touches is in `ids`.
+/// Provisioning can be interrupted once all its VM IDs are known.
 async fn run_or_roll_back(
     cfg: &Config,
     ids: &[&str],
@@ -365,7 +338,7 @@ async fn run_or_roll_back(
     work: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<(), CreateError> {
     let cancelled = async {
-        // A dropped sender means nobody can cancel any more.
+        // Closing the channel without a cancel request lets provisioning finish.
         if cancel.wait_for(|c| *c).await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -380,7 +353,7 @@ async fn run_or_roll_back(
     }
 }
 
-/// Kill every VM at once, so one stalled kill cannot hold back the others.
+/// Start all kills together so a stalled VM cannot delay the other requests.
 pub async fn rollback(cfg: &Config, message: String, ids: &[&str]) -> CreateError {
     let results = futures::future::join_all(ids.iter().map(|id| cfg.e2b.kill_reporting(id))).await;
     let mut leaked_boxes = Vec::new();
@@ -414,8 +387,7 @@ async fn provision_and_start(
 ) -> Result<(), String> {
     let e2b_id = boxed.sandbox_id.as_str();
 
-    // 3. Build the fence now (idempotent; launch-sandbox.sh checks it again)
-    //    and read back what's inside it. That observation is our evidence.
+    // Read the live interface list for the evidence. The launcher checks it again before exec.
     let fence = cfg
         .e2b
         .run_ok(e2b_id, "ip netns add os 2>/dev/null; ip -n os link set lo up && ip -n os -o link show | awk -F': ' '{print $2}'", "root")
@@ -431,7 +403,6 @@ async fn provision_and_start(
         ));
     }
 
-    // 4. This session's TLS identity + both papers, via NVIDIA's functions.
     let tls = generate_sandbox_tls_material(session_id).map_err(|e| e.to_string())?;
     let verification_keys = auth
         .verification_keys
@@ -474,7 +445,6 @@ async fn provision_and_start(
     .provision()
     .map_err(|e| e.to_string())?;
 
-    // 5. Write the agent side's papers, readable only by uid 1500.
     let bootstrap = papers.boundary_config.encode().map_err(|e| e.to_string())?;
     for (path, bytes) in [
         (boundary::BOOTSTRAP_PATH, bootstrap.as_slice()),
@@ -496,7 +466,6 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 6. Start OpenShell's runtime inside the fence (see launch-sandbox.sh).
     cfg.e2b
         .run_background(
             e2b_id,
@@ -505,14 +474,7 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 7. The worker side of the control channel. The supervisor VM opens a
-    //    reverse tunnel to this server; the server then listens on
-    //    control.sock, which the runtime dials. Only that one reverse Unix
-    //    socket, only behind the random path.
-    //    The server runs as its own uid 1501, so the workload uid can neither
-    //    change its rules (wstunnel reloads them) nor signal it. The socket
-    //    directory is 1501:1500 mode 2710 (workload template): with umask
-    //    0007 the socket is group 1500, which lets the runtime connect.
+    // Root owns the live rules. A separate tunnel UID keeps the workload from signaling the server.
     let path_secret = random_hex(16);
     let rules = tunnel_rules(&path_secret);
     cfg.e2b
@@ -549,7 +511,6 @@ async fn provision_and_start(
             "root",
         )
         .await?;
-    // It runs in the background: confirm it is up (a bad rules file exits it).
     cfg.e2b
         .run_ok(
             e2b_id,
@@ -561,7 +522,7 @@ async fn provision_and_start(
         )
         .await?;
 
-    // All task-specific supervisor state is written into A, never the control VM.
+    // Only the supervisor needs the launch JWT and the credentials for both tunnels.
     let supervisor_id = &supervisor_box.sandbox_id;
     cfg.e2b
         .run_ok(
@@ -655,16 +616,14 @@ async fn provision_and_start(
     Ok(())
 }
 
-/// wstunnel server rules for the worker VM: deny everything except one
-/// reverse tunnel that listens on the runtime's control socket, and only for
-/// clients that know this task's random path.
+/// Permit a reverse Unix tunnel only for this task's secret path and control socket.
 fn tunnel_rules(path_secret: &str) -> String {
     let socket = boundary::CONTROL_SOCKET_PATH.replace('.', "\\.");
     [
         "restrictions:".to_owned(),
         "  - name: openshell-control".to_owned(),
         "    match:".to_owned(),
-        // Single-quoted YAML: backslashes in the regex stay literal.
+        // Single quotes preserve regex backslashes in YAML.
         format!("      - !PathPrefix '^{path_secret}$'"),
         "    allow:".to_owned(),
         "      - !ReverseTunnel".to_owned(),
@@ -675,8 +634,7 @@ fn tunnel_rules(path_secret: &str) -> String {
     .join("\n")
 }
 
-/// User environment for the agent, minus names `OpenShell` reserves for itself
-/// (same protected list as NVIDIA's Docker driver).
+/// Filter reserved names before handing the environment to the workload.
 fn child_environment(sandbox: &DriverSandbox) -> HashMap<String, String> {
     let mut vars = sandbox
         .spec
@@ -692,7 +650,7 @@ fn child_environment(sandbox: &DriverSandbox) -> HashMap<String, String> {
 }
 
 /// Attempt both deletes even if one fails. Retain the record for safe retry.
-/// Returns how many of the two E2B actually removed.
+/// Counts only VMs removed by this call.
 pub async fn delete(
     cfg: &Config,
     sandbox_id: &str,
@@ -725,8 +683,7 @@ pub async fn delete(
 /// as uid/gid 1500, without user namespaces.
 pub fn check_supported(cfg: &Config, sandbox: &DriverSandbox) -> Result<(), String> {
     check_identity(sandbox)?;
-    // We do not advertise `openshell.compute.isolation-backend`; never fall
-    // back to the built-in runtime when an operator selected another one.
+    // Never fall back to the built-in runtime when the operator requested another backend.
     if sandbox
         .spec
         .as_ref()
@@ -813,11 +770,6 @@ pub mod tests {
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&target);
     }
-    /// A Config whose E2B helper is a Python fake that logs every call to
-    /// calls.jsonl. Special inputs: sandboxId "unreachable" fails, "stalled"
-    /// kills after 3 s; template "slow" creates after 1 s, "lost" reports an
-    /// error after E2B "allocated" lost-vm; list returns listed.json and fails
-    /// while list-fails exists; a `run` of "sleep" records its pid and sleeps.
     pub fn fake_config(
         name: &str,
     ) -> Result<(super::Config, std::path::PathBuf), Box<dyn std::error::Error>> {
@@ -918,7 +870,6 @@ else:
         let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
         let started = std::time::Instant::now();
         let creating = tokio::spawn(async move {
-            // Provisioning that would take far longer than the shutdown budget.
             let slow = async {
                 tokio::time::sleep(std::time::Duration::from_mins(1)).await;
                 Ok(())
@@ -992,8 +943,6 @@ else:
             .err()
             .ok_or("cancelled allocation must fail")?;
         assert!(error.message.contains("cancelled"));
-        // The outstanding create was awaited for its id, recorded, then killed;
-        // the supervisor was never created.
         assert_eq!(calls(&dir, "create"), 1);
         assert_eq!(recorded.snapshot(), vec!["slow-vm"]);
         assert_eq!(error.removed, 1);
@@ -1019,7 +968,6 @@ else:
         .err()
         .ok_or("a failed create must fail")?;
         assert!(error.message.contains("reply lost"));
-        // E2B may still create a VM later: the sweep stays pending.
         assert!(error.sweep_pending);
         assert_eq!(error.removed, 1);
         let log = std::fs::read_to_string(dir.join("calls.jsonl"))?;
@@ -1047,7 +995,6 @@ else:
         .err()
         .ok_or("a failed create must fail")?;
         assert!(error.sweep_pending);
-        // The health loop retries the sweep through this key.
         std::fs::remove_file(dir.join("list-fails"))?;
         assert!(
             super::retry_cleanup(&cfg, &super::sweep_key("sbx"))
@@ -1109,7 +1056,6 @@ else:
         let rolling_back = tokio::spawn(async move {
             super::rollback(&cfg, "cancelled".into(), &["stalled", "worker-vm"]).await
         });
-        // The worker kill starts while the supervisor kill is still stalled.
         let mut worker_killed = false;
         for _ in 0..40 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
