@@ -566,7 +566,7 @@ function cleanup(): Promise<void> {
   })()
   return cleaning
 }
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   process.once(signal, () => {
     console.error(`\n${signal}: cleaning up`)
     process.exitCode = 130

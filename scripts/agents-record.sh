@@ -11,6 +11,12 @@ export AGENTS_MARKS="$PWD/$OUT/marks.jsonl"
 connector=''
 finish() {
   result=$?
+  # Stop the fleet the way a user would (Ctrl+C in the manager pane) and let it
+  # delete its workers and providers before the terminal goes away.
+  if tmux -L openshell-agents has-session -t agents 2>/dev/null; then
+    tmux -L openshell-agents send-keys -t agents:0.0 C-c 2>/dev/null || true
+    for _ in $(seq 60); do pgrep -f 'scripts/agents.ts' >/dev/null || break; sleep 1; done
+  fi
   tmux -L openshell-agents kill-server 2>/dev/null || true
   if [ -n "$connector" ]; then kill "$connector" 2>/dev/null || true; fi
   exit "$result"
