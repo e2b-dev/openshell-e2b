@@ -137,7 +137,7 @@ The scripted demo has three acts:
 
 Every step is also a separate command: `setup`, `web`, `ask "<message>"`, `ask webhook`, `allow <host>`, `audit`, `check`, `cleanup`.
 
-**Web chat.** `npm run openclaw -- web` starts OpenClaw's own web UI (the Control UI of `openclaw gateway`) on loopback port 18789 inside the agent VM. `openshell forward service` carries it to `http://127.0.0.1:18789` on the laptop over the gateway channel, so the VM has no public port. The URL with its one-time token is in `dist/openclaw-demo/web.json`. The video uses this UI for the agent and the terminal for the operator.
+**Web chat.** `npm run openclaw -- web` starts OpenClaw's own web UI (the Control UI of `openclaw gateway`) on loopback port 18789 inside the agent VM. `openshell forward service` carries it to `http://127.0.0.1:18789` on the laptop over the gateway channel, so the VM has no public port. The URL with its session token (valid until the sandbox is deleted) is in `dist/openclaw-demo/web.json`. The video uses this UI for the agent and the terminal for the operator.
 
 **Video.** `media/openclaw/record.ts` records the terminal scenes with VHS and the web-chat scenes as Chrome screencast frames, with wall-clock marks around every wait. `media/openclaw/compose.ts` speeds up the waits (with a badge), adds a caption per scene, crossfades and adds an end card. The recorder refuses to export unless the audit log shows all three outcomes. It needs VHS, FFmpeg and Google Chrome.
 
@@ -148,9 +148,9 @@ Template notes (`templates/workload-openclaw.ts`):
 - OpenClaw is installed in `/usr/lib/openclaw`. The default Landlock policy blocks `/opt`. In the E2B base image, `/usr/local` is world-writable, and OpenClaw refuses to load plugins from world-writable paths.
 - `/etc/openclaw/openclaw.json` allows web fetch to OpenShell's synthetic DNS range (198.18.0.0/15). Without this, OpenClaw's SSRF guard blocks every allowed host.
 - The `openclaw` wrapper sets `SQLITE_TMPDIR=/tmp`, because Landlock blocks `/var/tmp`.
-- OpenShell matches a binary rule against the process and its ancestors. A `curl` started by OpenClaw's exec tool therefore gets OpenClaw's grants. The read-only (GET only) rule is what stops it from writing.
+- OpenShell matches a binary rule against the process and its ancestors. A `curl` started by OpenClaw's exec tool therefore gets OpenClaw's grants. The read-only rule (GET, HEAD and OPTIONS) is what stops it from writing.
 
-The driver reads `OPENSHELL_WORKLOAD_TEMPLATE` when it starts, and `npm run connect` reuses a running driver. `RESTART=1` restarts it with the template you name, so keep it when you switch between demos.
+The driver reads `OPENSHELL_WORKLOAD_TEMPLATE` when it starts, and `npm run connect` reuses a running driver. `RESTART=1` restarts it with the template you name, so keep it when you switch between demos. A driver restart removes the sandboxes it is running, so finish other work on that gateway first. Recording (`demo:record:*`) needs Google Chrome at its macOS path for the overlays.
 
 ## Coding-agent fleet: Claude Code, OpenCode and Codex under OpenShell
 
