@@ -43,7 +43,7 @@ const FIXTURE = 'fixtures/fleet-repo'
 const REPO = '/sandbox/fleet-repo' // `sandbox upload` puts a folder inside DEST under its own name
 const OUT = 'dist/agents'
 const AGENT_SECONDS = 600
-const CLAUDE_MODEL = process.env.FLEET_CLAUDE_MODEL ?? 'claude-haiku-4-5'
+const CLAUDE_MODEL = process.env.FLEET_CLAUDE_MODEL ?? 'claude-haiku-5-5'
 if (!/^[\w.-]+$/.test(CLAUDE_MODEL)) {
   throw new Error(`FLEET_CLAUDE_MODEL is not a model id: ${CLAUDE_MODEL}`)
 }
