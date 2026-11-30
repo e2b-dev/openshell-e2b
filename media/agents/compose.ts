@@ -99,7 +99,7 @@ rmSync(OV, { recursive: true, force: true })
 mkdirSync(OV, { recursive: true })
 const captions = [
   { from: 0, to: at('run_start') + 2, html: 'One manager, three coding agents, <b>one E2B VM pair each</b>' },
-  { from: at('run_start') + 2, to: ready + 1, html: 'Two Claude Code, one Codex, all under <b>NVIDIA OpenShell</b>' },
+  { from: at('run_start') + 2, to: ready + 1, html: 'Claude Code, OpenCode and Codex, all under <b>NVIDIA OpenShell</b>' },
   { from: ready + 1, to: done, html: 'The keys stay outside: each agent sees a <b>placeholder</b>' },
   { from: done, to: zoom - 0.3, html: 'Graded with the original tests, in a <b>fresh offline sandbox</b>' },
   { from: zoom - 0.3, to: raw, html: 'What each agent reached, and what OpenShell <b>denied</b>' },
@@ -123,7 +123,7 @@ ff(...inputs, '-filter_complex', filters.join(';'), '-map', `[v${overlays.length
 
 const END = 3.2
 const endCard = render('end', `<div class="end"><div class="title">Coding agents <span>on</span> E2B</div>
-  <div class="chip"><i>Claude Code</i> · <i>Codex</i> · NVIDIA OpenShell</div>
+  <div class="chip"><i>Claude Code</i> · <i>OpenCode</i> · <i>Codex</i> · NVIDIA OpenShell</div>
   <div class="tag">One policy for every agent. The keys never enter the VM.</div></div>`, true)
 const end = join(OUT, 'end.mp4')
 ff('-loop', '1', '-t', String(END), '-i', endCard, '-vf', NORM, '-c:v', 'libx264', '-crf', '14', end)

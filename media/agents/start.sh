@@ -12,7 +12,7 @@ tmux -L "$SOCKET" split-window -h -t agents:0.1 -l 67% "$(pane 2)"
 tmux -L "$SOCKET" split-window -h -t agents:0.2 -l 50% "$(pane 3)"
 tmux -L "$SOCKET" select-pane -t agents:0.0 -T "MANAGER · your laptop" \; set -p -t agents:0.0 @color "#7aa2f7"
 tmux -L "$SOCKET" select-pane -t agents:0.1 -T "1 · CLAUDE CODE · E2B VM pair" \; set -p -t agents:0.1 @color "#e0af68"
-tmux -L "$SOCKET" select-pane -t agents:0.2 -T "2 · CLAUDE CODE · E2B VM pair" \; set -p -t agents:0.2 @color "#e0af68"
+tmux -L "$SOCKET" select-pane -t agents:0.2 -T "2 · OPENCODE · E2B VM pair" \; set -p -t agents:0.2 @color "#9ece6a"
 tmux -L "$SOCKET" select-pane -t agents:0.3 -T "3 · CODEX · E2B VM pair" \; set -p -t agents:0.3 @color "#7dcfff"
 tmux -L "$SOCKET" select-pane -t agents:0.0
 # After the fleet cleans up, zoom the manager pane so the summary reads full width.

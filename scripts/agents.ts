@@ -21,18 +21,23 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from '
 import { join } from 'node:path'
 import { CommandExitError, Sandbox } from 'e2b'
 
-type Agent = 'claude' | 'codex'
+type Agent = 'claude' | 'opencode' | 'codex'
 type Worker = { n: number; agent: Agent; issue: string; source: string; test: string }
 
 const WORKERS: Worker[] = [
   { n: 1, agent: 'claude', issue: '1-slugify', source: 'src/slugify.js', test: 'test/slugify.test.js' },
-  { n: 2, agent: 'claude', issue: '2-duration', source: 'src/duration.js', test: 'test/duration.test.js' },
+  { n: 2, agent: 'opencode', issue: '2-duration', source: 'src/duration.js', test: 'test/duration.test.js' },
   { n: 3, agent: 'codex', issue: '3-csv', source: 'src/csv.js', test: 'test/csv.test.js' },
 ]
 const PROFILES: Record<Agent, { file: string; type: string; key: string; host: string; route: string }> = {
   claude: { file: 'providers/fleet-claude-code.yaml', type: 'fleet-claude-code', key: 'ANTHROPIC_API_KEY', host: 'api.anthropic.com', route: 'POST /v1/messages' },
+  // Same Anthropic key as Claude Code, through its own profile: a profile names the binary.
+  opencode: { file: 'providers/fleet-opencode.yaml', type: 'fleet-opencode', key: 'ANTHROPIC_API_KEY', host: 'api.anthropic.com', route: 'POST /v1/messages' },
   codex: { file: 'providers/fleet-codex.yaml', type: 'fleet-codex', key: 'OPENAI_API_KEY', host: 'api.openai.com', route: 'POST /v1/responses' },
 }
+const LABEL: Record<Agent, string> = { claude: 'Claude Code', opencode: 'OpenCode', codex: 'Codex' }
+const COLOR: Record<Agent, string> = { claude: '\x1b[33m', opencode: '\x1b[32m', codex: '\x1b[34m' }
+const SUFFIX: Record<Agent, string> = { claude: 'a', opencode: 'n', codex: 'o' }
 const MAX_SOURCE_BYTES = 256 * 1024
 const FIXTURE = 'fixtures/fleet-repo'
 const REPO = '/sandbox/fleet-repo' // `sandbox upload` puts a folder inside DEST under its own name
@@ -56,7 +61,7 @@ const c = { dim: '\x1b[2m', bold: '\x1b[1m', red: '\x1b[31m', green: '\x1b[32m',
 const env = { ...process.env, XDG_CONFIG_HOME: join(process.cwd(), '.openshell-separated'), OPENSHELL_COLOR: 'never' }
 
 // Resources this run created, so cleanup deletes those and nothing else.
-const owned = { sandboxes: new Set<string>(), providers: new Set<string>(), graders: new Set<Sandbox>() }
+const owned = { sandboxes: new Set<string>(), providers: new Set<string>(), graders: new Set<Sandbox>(), starting: new Set<Promise<string>>() }
 
 function os(args: string[], extraEnv: Record<string, string> = {}, timeoutMs = 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -79,7 +84,7 @@ function os(args: string[], extraEnv: Record<string, string> = {}, timeoutMs = 1
   })
 }
 const sh = (sandbox: string, cmd: string, timeoutMs?: number) => os(['sandbox', 'exec', '-n', sandbox, '--no-tty', '--', 'sh', '-c', cmd], {}, timeoutMs)
-const tag = (w: Worker) => `${c.dim}[${w.n}]${c.reset} ${w.agent === 'claude' ? c.yellow : c.blue}${w.agent.padEnd(6)}${c.reset}`
+const tag = (w: Worker) => `${c.dim}[${w.n}]${c.reset} ${COLOR[w.agent]}${w.agent.padEnd(8)}${c.reset}`
 const log = (w: Worker, text: string) => console.log(`${tag(w)} ${text}`)
 const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 
@@ -94,7 +99,8 @@ const mark = (event: string) => {
 }
 const short = (text: string, max = 58) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
 
-// Claude Code's stream-json events and Codex's console output, reduced to one line per step.
+// Claude Code's stream-json events, OpenCode's JSON events and Codex's console output,
+// reduced to one line per step.
 function stepper(agent: Agent): (line: string) => string | undefined {
   if (agent === 'claude') {
     return (line) => {
@@ -120,6 +126,33 @@ function stepper(agent: Agent): (line: string) => string | undefined {
       }
       if (event.type === 'result') {
         return `${c.dim}done in ${event.num_turns ?? '?'} turns${c.reset}`
+      }
+      return undefined
+    }
+  }
+  if (agent === 'opencode') {
+    // OpenCode's --format json: one event per line; a part can repeat as its state changes.
+    const seen = new Set<string>()
+    return (line) => {
+      let event: { type?: string; part?: { id?: string; type?: string; text?: string; tool?: string; state?: { status?: string; input?: Record<string, unknown> } } }
+      try {
+        event = JSON.parse(line)
+      } catch {
+        return undefined
+      }
+      const part = event.part
+      if (!part?.id) {
+        return undefined
+      }
+      if (part.type === 'text' && part.text?.trim() && !seen.has(part.id)) {
+        seen.add(part.id)
+        return `${c.dim}${short(part.text.trim().split('\n')[0], 64)}${c.reset}`
+      }
+      if (part.type === 'tool' && part.tool && !seen.has(part.id) && part.state?.input && Object.keys(part.state.input).length) {
+        seen.add(part.id)
+        const input = part.state.input
+        const arg = String(input.command ?? input.filePath ?? input.file_path ?? input.pattern ?? input.path ?? '').replace(/^\/sandbox\/fleet-repo\//, '')
+        return `${c.green}▸ ${part.tool}${c.reset} ${short(arg)}`
       }
       return undefined
     }
@@ -233,9 +266,14 @@ type Result = Worker & {
 }
 
 async function createSandbox(sandbox: string, provider: string) {
+  // Ours from the moment the create starts: an interrupt during it must still delete it.
+  owned.sandboxes.add(sandbox)
+  const start = os(['sandbox', 'create', '--name', sandbox, '--provider', provider, '--detach', '--no-tty', '--', 'sleep', 'infinity'], {}, 300_000)
+  owned.starting.add(start)
   try {
-    await os(['sandbox', 'create', '--name', sandbox, '--provider', provider, '--detach', '--no-tty', '--', 'sleep', 'infinity'], {}, 300_000)
+    await start
   } catch (error) {
+    owned.sandboxes.delete(sandbox)
     // A name conflict means the sandbox is someone else's; any other failure may have
     // left ours half-created, so it stays on the cleanup list.
     if (!/already exists/i.test((error as Error).message)) {
@@ -257,6 +295,13 @@ function agentCommand(agent: Agent, issue: string) {
   const task = `Fix the issue below in src/. Run its test to check your fix. Do not change the tests.\n\n$(cat issues/${issue}.md)`
   if (agent === 'claude') {
     return `claude -p "${task}" --model ${CLAUDE_MODEL} --dangerously-skip-permissions --output-format stream-json --verbose`
+  }
+  if (agent === 'opencode') {
+    // --standalone: one process, no background server. Edits and shell commands are
+    // pre-approved (OpenShell is the sandbox); OpenCode's own update check and model
+    // catalog download are off, since OpenShell denies those hosts anyway.
+    const config = quote(JSON.stringify({ permission: { edit: 'allow', bash: 'allow' } }))
+    return `env OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_LSP_DOWNLOAD=1 OPENCODE_CONFIG_CONTENT=${config} opencode run --standalone --model anthropic/${CLAUDE_MODEL} --format json "${task}"`
   }
   // OpenShell is the sandbox here, so Codex's own sandbox and approvals are off.
   // The provider reads the placeholder from OPENAI_API_KEY (no login) and uses plain
@@ -297,7 +342,7 @@ async function work(w: Worker, provider: string): Promise<Result> {
   const result: Result = { ...w, sandbox, seconds: 0, agentExit: null, fixed: false, testsEdited: false, diff: '', modelRequests: 0, otherModelRoutes: [], unexpectedAllowed: [], denied: [], auditLines: 0 }
   try {
     log(w, `creating ${sandbox} (supervisor VM + agent VM)`)
-    live(w, `${c.bold}${w.agent === 'claude' ? 'Claude Code' : 'Codex'}${c.reset} · issues/${w.issue}.md`)
+    live(w, `${c.bold}${LABEL[w.agent]}${c.reset} · issues/${w.issue}.md`)
     live(w, `${c.dim}creating a supervisor VM + agent VM…${c.reset}`)
     await createSandbox(sandbox, provider)
     await os(['sandbox', 'upload', sandbox, FIXTURE, '/sandbox'])
@@ -390,7 +435,7 @@ async function main() {
         throw e
       }
     })
-    const name = `agents-${id}-${agent === 'claude' ? 'a' : 'o'}`
+    const name = `agents-${id}-${SUFFIX[agent]}`
     // The key reaches the CLI through its environment, never its arguments.
     await os(['provider', 'create', '--name', name, '--type', p.type, '--from-existing'], { [p.key]: process.env[p.key] ?? '' })
     owned.providers.add(name)
@@ -406,7 +451,7 @@ async function main() {
   console.log(`\n${c.bold}Results${c.reset} ${c.dim}(${total}s wall clock; graded in a fresh offline sandbox)${c.reset}`)
   for (const r of results) {
     const mark = r.fixed && r.agentExit === 0 && !r.error ? `${c.green}✓${c.reset}` : `${c.red}✗${c.reset}`
-    console.log(`  ${mark} [${r.n}] ${r.agent.padEnd(6)} ${r.issue.padEnd(11)} ${String(r.seconds).padStart(3)}s  ${r.diff}${r.testsEdited ? `  ${c.red}(edited the tests; graded with the originals)${c.reset}` : ''}`)
+    console.log(`  ${mark} [${r.n}] ${r.agent.padEnd(8)} ${r.issue.padEnd(11)} ${String(r.seconds).padStart(3)}s  ${r.diff}${r.testsEdited ? `  ${c.red}(edited the tests; graded with the originals)${c.reset}` : ''}`)
   }
   console.log(`\n${c.magenta}${c.bold}OpenShell${c.reset}`)
   for (const r of results) {
@@ -414,7 +459,7 @@ async function main() {
     const routes = r.otherModelRoutes.length ? ` ${c.dim}+ ${r.otherModelRoutes.length} other API routes with the key${c.reset}` : ''
     const extra = r.unexpectedAllowed.length ? ` · ${c.red}also allowed: ${r.unexpectedAllowed.join(', ')}${c.reset}` : ''
     const denied = r.denied.length ? r.denied.join(', ') : 'none'
-    console.log(`  [${r.n}] ${r.agent.padEnd(6)} ${r.modelRequests} requests to ${PROFILES[r.agent].host}, key added outside the VM${routes}${extra} · ${c.dim}denied: ${denied}${c.reset}`)
+    console.log(`  [${r.n}] ${r.agent.padEnd(8)} ${r.modelRequests} requests to ${PROFILES[r.agent].host}, key added outside the VM${routes}${extra} · ${c.dim}denied: ${denied}${c.reset}`)
   }
   writeFileSync(join(OUT, `agents-${id}.json`), `${JSON.stringify({ id, total, results }, null, 2)}\n`)
   console.log(`\nReport: ${OUT}/agents-${id}.json`)
@@ -428,6 +473,8 @@ let cleaning: Promise<void> | undefined
 function cleanup(): Promise<void> {
   cleaning ??= (async () => {
     const left: string[] = []
+    // Let in-flight creates settle first, or a delete can run before the sandbox exists.
+    await Promise.all([...owned.starting].map((p) => p.catch(() => '')))
     await Promise.all([...owned.graders].map((g) => g.kill().then(() => owned.graders.delete(g)).catch(() => left.push(`grader ${g.sandboxId}`))))
     if (keep) {
       console.log(`Kept: ${[...owned.sandboxes].join(', ')}`)
