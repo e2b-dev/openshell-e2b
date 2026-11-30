@@ -35,6 +35,14 @@ const names: { sandbox: string; provider: string } = (() => {
   }
 })()
 const SANDBOX = names.sandbox
+// A create that failed with "already exists" hit someone else's resource: forget that
+// name, so cleanup never deletes it.
+function collided(kind: 'provider' | 'sandbox' | undefined) {
+  if (kind) {
+    names[kind] = ''
+    writeFileSync(NAMES, JSON.stringify(names))
+  }
+}
 // The create in flight, if any: cleanup waits for it, or the delete could run before the sandbox exists.
 let starting: Promise<string> | undefined
 const PROVIDER = names.provider
@@ -86,7 +94,10 @@ const env = { ...inherited, XDG_CONFIG_HOME: CONFIG, OPENSHELL_COLOR: 'never' }
 // True once this process has recorded its own names, so only it cleans them up.
 let claimed = false
 // Our own `openshell forward service` process, not a reused PID.
-const isForward = (pid: number) => spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout.includes('forward service')
+const isForward = (pid: number) => {
+  const command = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout
+  return command.includes('forward service') && command.includes(` ${SANDBOX}`)
+}
 
 function os(args: string[], input?: string): string {
   const r = spawnSync('.bin/openshell', args, { env, encoding: 'utf8', input: input ?? '', timeout: 600_000, maxBuffer: 64 * 1024 * 1024 })
@@ -150,10 +161,16 @@ async function setup() {
     // The key reaches the CLI through its environment, never its arguments.
     const r = spawnSync('.bin/openshell', ['provider', 'create', '--name', PROVIDER, '--type', 'openclaw-anthropic', '--from-existing'],
       { env: { ...env, ANTHROPIC_API_KEY: key }, encoding: 'utf8', input: '' })
-    if (r.status !== 0) { throw new Error(`provider create: ${r.stderr.trim()}`) }
+    if (r.status !== 0) {
+      collided(/already exists/i.test(r.stderr) ? 'provider' : undefined)
+      throw new Error(`provider create: ${r.stderr.trim()}`)
+    }
     // A name clash fails here instead of reusing someone else's sandbox.
     starting = osAsync(['sandbox', 'create', '--name', SANDBOX, '--provider', PROVIDER, '--detach', '--no-tty', '--', 'sleep', 'infinity'])
-    await starting
+    await starting.catch((error: Error) => {
+      collided(/already exists/i.test(error.message) ? 'sandbox' : undefined)
+      throw error
+    })
     let ready = false
     for (let i = 0; i < 180 && !ready; i++) {
       ready = (await osAsync(['sandbox', 'list'])).split('\n').some((l) => l.startsWith(`${SANDBOX} `) && /\bReady\b/.test(l))
@@ -233,6 +250,7 @@ const WEB_PORT = 18789
 const WEB_STATE = 'dist/openclaw-demo/web.json'
 
 async function web() {
+  let saved: string | undefined
   // Already running for this sandbox: reuse it rather than start a second gateway and forward.
   try {
     const state = JSON.parse(readFileSync(WEB_STATE, 'utf8'))
@@ -240,8 +258,12 @@ async function web() {
       console.log(`${c.green}●${c.reset} ${c.bold}WEB CHAT${c.reset}  http://127.0.0.1:${WEB_PORT}  ${c.dim}already running${c.reset}`)
       return
     }
+    if (state.sandbox === SANDBOX) {
+      saved = new URL(state.url).hash.replace('#token=', '')
+    }
   } catch { /* not running */ }
-  const token = randomBytes(16).toString('hex')
+  // The gateway in the VM keeps its token: if only the forward died, reuse it.
+  const token = saved ?? randomBytes(16).toString('hex')
   await spin('starting OpenClaw web chat in the microVM', async () => {
     await osAsync(['sandbox', 'exec', '-n', SANDBOX, '--no-tty', '--', 'sh', '-c',
       `cd /sandbox && OPENCLAW_STATE_DIR=/sandbox/.openclaw nohup setsid openclaw gateway --allow-unconfigured --bind loopback --port ${WEB_PORT} --auth token --token ${token} >/tmp/openclaw-gateway.log 2>&1 </dev/null &
@@ -275,7 +297,8 @@ function cleanup() {
   } catch { /* no forward running */ }
   rmSync(WEB_STATE, { force: true })
   const left: string[] = []
-  for (const args of [['sandbox', 'delete', SANDBOX], ['provider', 'delete', PROVIDER]]) {
+  const targets = [names.sandbox ? ['sandbox', 'delete', names.sandbox] : [], names.provider ? ['provider', 'delete', names.provider] : []].filter((a) => a.length)
+  for (const args of targets) {
     try {
       os(args)
     } catch (e) {
@@ -334,7 +357,7 @@ async function main(command: string | undefined, rest: string[]) {
   else if (command === 'cleanup') { cleanup() }
   else if (command === 'run') {
     // Ctrl+C or SIGTERM also deletes the sandbox and the provider holding the key.
-    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
       process.once(signal, () => {
         console.error(`\n${signal}: cleaning up`)
         void (starting ?? Promise.resolve('')).catch(() => '').then(() => {
