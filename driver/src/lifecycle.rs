@@ -1,6 +1,16 @@
 //! Create and tear down one supervisor VM and one worker VM per task.
 //! The supervisor opens a reverse tunnel to the worker. The runtime reaches
 //! the supervisor through a local socket even with internet access disabled.
+//!
+//! ```text
+//! control VM: gateway + this driver
+//!      ▲ wss :9000
+//! A (supervisor): openshell-supervisor listens on 127.0.0.1:17000
+//!      │ wss :9000, reverse tunnel opened by A
+//!      ▼
+//! B (worker): wstunnel server (uid 1501) ── control.sock
+//!      openshell-sandbox (uid 1500) dials control.sock; B has no egress
+//! ```
 
 use crate::boundary::{self, E2bBoundarySpec};
 use crate::e2b::E2b;

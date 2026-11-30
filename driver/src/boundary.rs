@@ -1,5 +1,13 @@
 //! Build the worker bootstrap and supervisor descriptor for one session.
 //! Both carry the same worker identity, resource claims and fence evidence.
+//!
+//! ```text
+//!                  E2bBoundarySpec ── provision()
+//!          ┌──────────────┴──────────────┐
+//! BoundaryConfig                  SandboxRuntimeDescriptor
+//! bootstrap.json in B             runtime-descriptor.json in A
+//! dial control.sock               listen on 127.0.0.1:17000
+//! ```
 
 use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{CredentialEpoch, SessionRotation};
