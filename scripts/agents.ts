@@ -15,9 +15,9 @@
 // Needs a gateway whose driver uses the two-agent worker template:
 //   OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-agents npm run connect
 // and E2B_API_KEY, ANTHROPIC_API_KEY and OPENAI_API_KEY (for the Codex worker) in .env.
-import { randomBytes } from 'node:crypto'
-import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CommandExitError, Sandbox } from 'e2b'
 
@@ -52,8 +52,24 @@ const keep = process.argv.includes('--keep')
 
 // The fixture's test/ tree, in the same shape the worker reports it, to detect any test change.
 function manifest(): string {
-  const r = spawnSync('sh', ['-c', `cd ${FIXTURE} && find test -print0 | sort -z | xargs -0 stat -f '%HT %N' | sed 's/^Regular File/regular file/; s/^Directory/directory/' | head -c 65536; find test -type f -print0 | sort -z | xargs -0 shasum -a 256 | head -c 65536`], { encoding: 'utf8' })
-  return r.stdout
+  // Same shape as the worker's `stat -c '%F %n'` and `sha256sum` output, built with Node
+  // so it works the same on macOS and Linux.
+  const entries: { path: string; type: string }[] = []
+  const walk = (rel: string) => {
+    const st = lstatSync(join(FIXTURE, rel))
+    entries.push({ path: rel, type: st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symbolic link' : 'regular file' })
+    if (st.isDirectory()) {
+      for (const name of readdirSync(join(FIXTURE, rel))) {
+        walk(`${rel}/${name}`)
+      }
+    }
+  }
+  walk('test')
+  entries.sort((x, y) => Buffer.compare(Buffer.from(x.path), Buffer.from(y.path)))
+  const types = entries.map((e) => `${e.type} ${e.path}\n`).join('')
+  const sums = entries.filter((e) => e.type === 'regular file')
+    .map((e) => `${createHash('sha256').update(readFileSync(join(FIXTURE, e.path))).digest('hex')}  ${e.path}\n`).join('')
+  return types + sums
 }
 const testManifest = manifest()
 
@@ -212,10 +228,15 @@ function stepper(agent: Agent): (line: string) => string | undefined {
 function osStream(args: string[], onLine: (line: string) => void, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('.bin/openshell', args, { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs })
-    const chunks: Buffer[] = []
+    // Keep only the last 200 KB, and cut over-long lines, so a noisy worker can't fill memory.
+    const LIMIT = 200_000
+    let kept = Buffer.alloc(0)
     let pending = Buffer.alloc(0)
     child.stdout.on('data', (d: Buffer) => {
-      chunks.push(d)
+      kept = Buffer.concat([kept, d])
+      if (kept.length > LIMIT) {
+        kept = kept.subarray(kept.length - LIMIT)
+      }
       pending = Buffer.concat([pending, d])
       let nl = pending.indexOf(10)
       while (nl >= 0) {
@@ -223,12 +244,15 @@ function osStream(args: string[], onLine: (line: string) => void, timeoutMs: num
         pending = pending.subarray(nl + 1)
         nl = pending.indexOf(10)
       }
+      if (pending.length > LIMIT) {
+        pending = Buffer.alloc(0)
+      }
     })
     child.stderr.on('data', () => {})
     child.on('error', reject)
     child.on('close', (code, signal) => {
       if (code === 0) {
-        resolve(Buffer.concat(chunks).toString('utf8'))
+        resolve(kept.toString('utf8'))
       } else {
         reject(new Error(`openshell sandbox exec: ${signal ? `killed (${signal})` : `exit ${code}`}`))
       }
@@ -323,8 +347,13 @@ function agentCommand(agent: Agent, issue: string) {
 // with no internet access and no keys. Only that one file comes from the worker.
 async function grade(w: Worker, source: string): Promise<boolean> {
   checkStop()
-  const grader = await Sandbox.create({ allowInternetAccess: false, timeoutMs: 300_000 })
-  owned.graders.add(grader)
+  // Tracked while it is being created, so Ctrl+C during the create still kills it.
+  const creating = Sandbox.create({ allowInternetAccess: false, timeoutMs: 300_000 }).then((g) => {
+    owned.graders.add(g)
+    return g
+  })
+  owned.starting.add(creating)
+  const grader = await creating
   try {
     const root = '/home/user/grade'
     for (const file of ['package.json', w.test]) {
@@ -378,7 +407,7 @@ async function work(w: Worker, provider: string): Promise<Result> {
     mark(`done_${w.n}`)
     const exit = Number(/AGENT_EXIT=(\d+)/.exec(out)?.[1] ?? -1)
     result.agentExit = exit === 124 ? 'timeout' : exit
-    writeFileSync(join(OUT, `${sandbox}-agent.txt`), out.slice(-200_000))
+    writeFileSync(join(OUT, `${sandbox}-agent.txt`), out)
 
     // Collect only data; nothing the worker wrote runs on this machine.
     // A regular file only (no symlink), and bounded.
@@ -397,7 +426,7 @@ async function work(w: Worker, provider: string): Promise<Result> {
     const model = PROFILES[w.agent].host
     const route = PROFILES[w.agent].route
     const onModel = decisions.filter((d) => d.allowed && d.kind === 'http' && hostOf(d) === model)
-    const isRoute = (d: Decision) => `${d.who} ${new URL(d.target).pathname}`.startsWith(route)
+    const isRoute = (d: Decision) => `${d.who} ${new URL(d.target).pathname}` === route
     result.modelRequests = onModel.filter(isRoute).length
     result.otherModelRoutes = [...new Set(onModel.filter((d) => !isRoute(d)).map((d) => `${d.who} ${new URL(d.target).pathname}`))]
     if (result.modelRequests === 0) {

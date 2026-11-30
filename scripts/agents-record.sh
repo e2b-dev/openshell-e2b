@@ -27,5 +27,5 @@ fi
 vhs media/agents/agents.tape
 # Refuse to publish a run where any worker failed.
 report=$(ls -t dist/agents/agents-*.json | head -1)
-node -e "const r=require('./$report'); if(!r.results.every(x=>x.fixed&&x.agentExit===0&&!x.error)){console.error('fleet run failed: $report');process.exit(1)} console.log('fleet run OK: $report')"
+node -e "const r=require('./$report'); if(!r.results.every(x=>x.fixed&&x.agentExit===0&&!x.error&&x.unexpectedAllowed.length===0)){console.error('fleet run failed: $report');process.exit(1)} console.log('fleet run OK: $report')"
 node --import tsx media/agents/compose.ts

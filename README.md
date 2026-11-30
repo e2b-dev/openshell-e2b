@@ -158,7 +158,7 @@ A manager on your laptop starts three coding agents in parallel, one bug each, i
 
 ```bash
 npm run template:workload:agents   # once: E2B's claude template + Codex 0.169.0 + OpenCode 2.3.0 (pinned, SHA-256 verified)
-OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-agents npm run connect   # terminal 1
+RESTART=1 OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-agents npm run connect   # terminal 1
 npm run agents                     # terminal 2: 3 workers, graded, then cleanup
 npm run demo:record:agents         # live run → media/agents-demo.mp4 (+ 720p copy)
 ```
