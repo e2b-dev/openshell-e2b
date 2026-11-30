@@ -11,7 +11,6 @@
 //!   `CreateSandbox`                     E2B box + fence + runtime + supervisor ✅ (lifecycle.rs)
 //!   Get / List / `WatchSandboxes`       from our in-memory table              ✅
 //!   `DeleteSandbox`                     stop supervisor + tunnel, kill E2B box ✅
-//!   Stop / Start / Suspend            "not implemented yet"                 ⏳
 //!
 //! State lives in memory. If the driver restarts, it forgets its sandboxes
 //! (the E2B boxes stay tagged with metadata, so they can be found and cleaned).
@@ -285,12 +284,7 @@ impl E2bDriver {
             driver_name: DRIVER_NAME.to_string(),
             driver_version: env!("CARGO_PKG_VERSION").to_string(),
             default_image: self.cfg.template.clone(),
-            // True would make the gateway stop every running sandbox on its
-            // shutdown and start them again on startup. Stop/Start are not
-            // implemented yet, so a gateway restart would fail them. With
-            // false, a gateway-only restart finds the pairs again through
-            // List/Watch; a driver restart reaps its VMs and the gateway
-            // prunes the missing records. Revisit with stop/start (step 2).
+            // Gateway restarts would strand running sandboxes until the driver supports Stop and Start.
             gateway_manages_lifecycle: false,
             supports_sandbox_authentication: false,
             // "Ready" is declared by the gateway when the supervisor connects,

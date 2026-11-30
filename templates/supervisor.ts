@@ -1,5 +1,3 @@
-// Per-task supervisor VM (A): OpenShell supervisor + policy proxy + two tunnel
-// clients. No compute driver and no E2B API key.
 import { Template, defaultBuildLogger } from 'e2b'
 import { DIST, TEMPLATES, WSTUNNEL_LINUX } from '../scripts/openshell.ts'
 

@@ -13,7 +13,6 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 mkdir -p .bin
-# Check the CLI archive against NVIDIA's SHA-256 manifest before extracting it.
 release="https://github.com/NVIDIA/OpenShell/releases/download/${OPENSHELL_TAG}"
 asset="openshell-${os_target}.tar.gz"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
