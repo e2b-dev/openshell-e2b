@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=dist/agents-video
+# The video labels worker 3 as Codex; without the OpenAI key it would run Claude Code.
+grep -q '^OPENAI_API_KEY=.' .env || { echo 'OPENAI_API_KEY is missing from .env (the video shows a Codex worker).' >&2; exit 1; }
 rm -rf "$OUT" && mkdir -p "$OUT"
 export AGENTS_MARKS="$PWD/$OUT/marks.jsonl"
 connector=''

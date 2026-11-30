@@ -74,7 +74,9 @@ function manifest(): string {
 const testManifest = manifest()
 
 const c = { dim: '\x1b[2m', bold: '\x1b[1m', red: '\x1b[31m', green: '\x1b[32m', yellow: '\x1b[33m', blue: '\x1b[34m', magenta: '\x1b[35m', reset: '\x1b[0m' }
-const env = { ...process.env, XDG_CONFIG_HOME: join(process.cwd(), '.openshell-separated'), OPENSHELL_COLOR: 'never' }
+// The CLI talks to this checkout's gateway only: drop overrides that would point it elsewhere.
+const { OPENSHELL_GATEWAY: _gateway, OPENSHELL_GATEWAY_ENDPOINT: _endpoint, ...inherited } = process.env
+const env = { ...inherited, XDG_CONFIG_HOME: join(process.cwd(), '.openshell-separated'), OPENSHELL_COLOR: 'never' }
 
 // Resources this run created, so cleanup deletes those and nothing else.
 const owned = { sandboxes: new Set<string>(), providers: new Set<string>(), graders: new Set<Sandbox>(), starting: new Set<Promise<unknown>>() }
@@ -482,7 +484,15 @@ async function main() {
     owned.providers.add(name)
     const creating = os(['provider', 'create', '--name', name, '--type', p.type, '--from-existing'], { [p.key]: process.env[p.key] ?? '' })
     owned.starting.add(creating)
-    await creating
+    try {
+      await creating
+    } catch (error) {
+      // A name conflict means the provider is another run's: don't delete it.
+      if (/already exists/i.test((error as Error).message)) {
+        owned.providers.delete(name)
+      }
+      throw error
+    }
     providers[agent] = name
   }
 
