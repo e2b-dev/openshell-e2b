@@ -152,6 +152,41 @@ Template notes (`templates/workload-openclaw.ts`):
 
 The driver reads `OPENSHELL_WORKLOAD_TEMPLATE` when it starts, and `npm run connect` reuses a running driver. `RESTART=1` restarts it with the template you name, so keep it when you switch between demos. A driver restart removes the sandboxes it is running, so finish other work on that gateway first. Recording (`demo:record:*`) needs Google Chrome at its macOS path for the overlays.
 
+## Coding-agent fleet: Claude Code, OpenCode and Codex under OpenShell
+
+A manager on your laptop starts three coding agents in parallel, one bug each, in their own OpenShell sandboxes: Claude Code, OpenCode and Codex. Each worker is a supervisor VM and an agent VM. Claude Code and OpenCode use the same Anthropic key, through separate providers.
+
+```bash
+npm run template:workload:agents   # once: E2B's claude template + Codex 0.169.0 + OpenCode 2.3.0 (pinned, SHA-256 verified)
+RESTART=1 OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-agents npm run connect   # terminal 1
+npm run agents                     # terminal 2: 3 workers, graded, then cleanup
+npm run demo:record:agents         # live run → media/agents-demo.mp4 (+ 720p copy)
+```
+
+`.env` needs `E2B_API_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Without the OpenAI key, worker 3 runs Claude Code instead of Codex.
+
+What the run shows:
+
+- **Keys stay outside.** Each worker gets one provider (`providers/fleet-claude-code.yaml`, `fleet-opencode.yaml` or `fleet-codex.yaml`). A profile names the binary that may use the key, so Claude Code and OpenCode share the Anthropic key through two profiles. Inside the VM the key is an `openshell:resolve:…` placeholder. Supervisor A adds the real key only to requests to that agent's API host from that agent's binary or a program it starts.
+- **Nothing else is reachable.** No rule allows any other host. A live run on 2026-11-27 recorded these denials: Claude Code's Datadog telemetry and updater, and Codex's calls to `github.com`, `api.github.com` and `chatgpt.com`.
+- **The key reaches more than inference.** Besides `POST /v1/messages`, Claude Code used its key on about ten other `api.anthropic.com` routes (settings, metrics, event logging). The run lists them, because the provider grants the whole host.
+- **The manager does not trust the agents.** Only the assigned source file leaves the worker, as a regular file of at most 256 KiB. The original test runs against it in a fresh E2B sandbox with no internet and no keys. Changes to `test/` are reported.
+
+`fixtures/fleet-repo` is a tiny library with three real bugs and failing tests. Each run writes `dist/agents/agents-<id>.json` with each agent's exit status, the grade, the requests on the model host and every denial. `dist/agents/live/<n>.log` has one line per agent step; the video shows those logs.
+
+Notes on OpenCode under OpenShell:
+
+- `opencode run --standalone` runs in one process; without it, a background `opencode serve` can be left holding OpenCode's state.
+- Edits and shell commands are pre-approved through `OPENCODE_CONFIG_CONTENT`, and OpenCode's update check and model catalog download are turned off (OpenShell denies those hosts anyway).
+- Inside OpenShell it made only inference calls (`POST /v1/messages`) in our runs.
+
+Notes on Codex under OpenShell:
+
+- OpenShell sets the placeholder only under the variable the key came from (`OPENAI_API_KEY`), and Codex does not read that variable without a login. `scripts/agents.ts` gives Codex a model provider with `env_key = "OPENAI_API_KEY"` instead.
+- That provider sets `supports_websockets = false`. OpenShell's REST rule refuses the WebSocket upgrade Codex tries first.
+- Codex runs its shell tool through `codex-code-mode-host`, a separate release binary. The template installs it next to `codex`.
+- Codex runs with `--dangerously-bypass-approvals-and-sandbox`, because OpenShell is the sandbox.
+
 ## Build and test
 
 ```bash
