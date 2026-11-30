@@ -15,12 +15,27 @@
 // gateway; inside the sandbox OpenClaw only sees a placeholder.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 
-const SANDBOX = 'claw'
-const PROVIDER = 'anthropic'
+// Names are per run, so a run never picks up another run's sandbox, policy or log.
+// `setup` and `run` pick new ones; the single-step commands read them from NAMES.
+const NAMES = 'dist/openclaw-demo/names.json'
+const freshNames = ['setup', 'run'].includes(process.argv[2] ?? '')
+const names: { sandbox: string; provider: string } = (() => {
+  if (freshNames) {
+    const id = randomBytes(3).toString('hex')
+    return { sandbox: `claw-${id}`, provider: `anthropic-${id}` }
+  }
+  try {
+    return JSON.parse(readFileSync(NAMES, 'utf8'))
+  } catch {
+    return { sandbox: '', provider: '' }
+  }
+})()
+const SANDBOX = names.sandbox
+const PROVIDER = names.provider
 const PROFILE = 'providers/openclaw-anthropic.yaml'
 const NODE = '/usr/lib/openclaw/tools/node-v24.22.1/bin/node' // OpenClaw's bundled Node
 const CONFIG = join(process.cwd(), '.openshell-separated')
@@ -83,10 +98,12 @@ function audit(): Record[] {
     const t = Number(/^\[(\d+\.\d+)\]/.exec(raw)?.[1] ?? 0)
     const http = /HTTP:\w+ \[\w+\] (ALLOWED|DENIED) (\w+) (\S+)/.exec(raw)
     const net = /NET:OPEN \[\w+\] (ALLOWED|DENIED) (\S+?)\(\d+\) -> (\S+)/.exec(raw)
-    if (http && !http[3].includes('api.anthropic.com')) {
-      records.push({ t, allowed: http[1] === 'ALLOWED', line: `${http[2].padEnd(5)} ${http[3]}` })
-    } else if (http) {
+    // Only an allowed request to exactly api.anthropic.com is a model call with the key
+    // added; a denied one stays a denial, so a profile/template mismatch shows up.
+    if (http && http[1] === 'ALLOWED' && new URL(http[3]).hostname === 'api.anthropic.com') {
       records.push({ t, allowed: true, line: 'model call  api.anthropic.com  (key added by the supervisor)' })
+    } else if (http) {
+      records.push({ t, allowed: http[1] === 'ALLOWED', line: `${http[2].padEnd(5)} ${http[3]}` })
     } else if (net && net[1] === 'DENIED') {
       records.push({ t, allowed: false, line: `${net[2].split('/').pop()?.padEnd(5)} ${net[3]}` })
     }
@@ -114,31 +131,33 @@ async function setup() {
   assert(key, 'ANTHROPIC_API_KEY is missing from .env')
   const { version, placeholder } = await spin('creating the sandbox: supervisor VM + agent VM', async () => {
     try { os(['provider', 'profile', 'import', '-f', PROFILE, '--global']) } catch { /* already imported */ }
-    try { os(['provider', 'get', PROVIDER]) } catch {
-      // The key reaches the CLI through its environment, never its arguments.
-      const r = spawnSync('.bin/openshell', ['provider', 'create', '--name', PROVIDER, '--type', 'openclaw-anthropic', '--from-existing'],
-        { env: { ...env, ANTHROPIC_API_KEY: key }, encoding: 'utf8', input: '' })
-      if (r.status !== 0) { throw new Error(`provider create: ${r.stderr.trim()}`) }
-    }
-    // `create` stays attached to the sandbox's command, so it runs detached; readiness is polled.
+    // Record this run's names first, so cleanup (also from another process) finds them.
     mkdirSync('dist/openclaw-demo', { recursive: true })
-    const log = openSync('dist/openclaw-demo/create.log', 'w')
-    spawn('.bin/openshell', ['sandbox', 'create', '--name', SANDBOX, '--provider', PROVIDER, '--no-tty', '--', 'sleep', 'infinity'],
-      { env, detached: true, stdio: ['ignore', log, log] }).unref()
+    writeFileSync(NAMES, JSON.stringify(names))
+    // The key reaches the CLI through its environment, never its arguments.
+    const r = spawnSync('.bin/openshell', ['provider', 'create', '--name', PROVIDER, '--type', 'openclaw-anthropic', '--from-existing'],
+      { env: { ...env, ANTHROPIC_API_KEY: key }, encoding: 'utf8', input: '' })
+    if (r.status !== 0) { throw new Error(`provider create: ${r.stderr.trim()}`) }
+    // A name clash fails here instead of reusing someone else's sandbox.
+    await osAsync(['sandbox', 'create', '--name', SANDBOX, '--provider', PROVIDER, '--detach', '--no-tty', '--', 'sleep', 'infinity'])
     let ready = false
     for (let i = 0; i < 180 && !ready; i++) {
       ready = (await osAsync(['sandbox', 'list'])).split('\n').some((l) => l.startsWith(`${SANDBOX} `) && /\bReady\b/.test(l))
       if (!ready) { await new Promise((r) => setTimeout(r, 1000)) }
     }
-    if (!ready) { throw new Error(`sandbox did not become Ready: ${readFileSync('dist/openclaw-demo/create.log', 'utf8')}`) }
+    if (!ready) { throw new Error(`sandbox ${SANDBOX} did not become Ready`) }
     const run = async (cmd: string) => (await osAsync(['sandbox', 'exec', '-n', SANDBOX, '--no-tty', '--', 'sh', '-c', cmd])).trim()
     return {
       version: await run('openclaw --version | head -1'),
-      placeholder: await run('v="$ANTHROPIC_API_KEY"; echo "${v%"${v#????????????????????}"}…"'),
+      // A yes/no check: no part of the value is printed, even if injection failed.
+      placeholder: await run('case "$ANTHROPIC_API_KEY" in openshell:resolve:*) echo yes;; *) echo no;; esac'),
     }
   })
+  if (placeholder !== 'yes') {
+    throw new Error('ANTHROPIC_API_KEY in the sandbox is not an OpenShell placeholder')
+  }
   console.log(`${c.green}●${c.reset} ${c.bold}AGENT READY${c.reset}  ${version.replace(/ \(.*\)/, '')} in its own E2B microVM`)
-  console.log(`  ${c.dim}API key inside the VM:${c.reset} ${c.cyan}${placeholder}${c.reset}  ${c.dim}placeholder; OpenShell adds the real key outside${c.reset}`)
+  console.log(`  ${c.dim}API key inside the VM:${c.reset} ${c.cyan}openshell:resolve:…${c.reset}  ${c.dim}placeholder; OpenShell adds the real key outside${c.reset}`)
   mark(Date.now() / 1000)
 }
 
@@ -217,11 +236,29 @@ async function web() {
   console.log(`${c.green}●${c.reset} ${c.bold}WEB CHAT${c.reset}  http://127.0.0.1:${WEB_PORT}  ${c.dim}OpenClaw's own UI, tunneled by OpenShell; no public port${c.reset}`)
 }
 
+// Deletes this run's sandbox and provider (the names in NAMES), and nothing else.
 function cleanup() {
   try { process.kill(JSON.parse(readFileSync(WEB_STATE, 'utf8')).pid) } catch { /* no forward running */ }
-  for (const args of [['sandbox', 'delete', SANDBOX], ['provider', 'delete', PROVIDER]]) {
-    try { os(args) } catch { /* already gone */ }
+  if (!SANDBOX) {
+    console.log('nothing to clean up')
+    return
   }
+  const left: string[] = []
+  for (const args of [['sandbox', 'delete', SANDBOX], ['provider', 'delete', PROVIDER]]) {
+    try {
+      os(args)
+    } catch (e) {
+      if (!/not found/i.test((e as Error).message)) {
+        left.push(`${args[0]} ${args[2]}`)
+      }
+    }
+  }
+  if (left.length) {
+    console.error(`${c.red}not deleted${c.reset}: ${left.join(', ')}`)
+    process.exitCode = 1
+    return
+  }
+  rmSync(NAMES, { force: true })
   console.log('cleaned up')
 }
 
@@ -264,7 +301,17 @@ async function main(command: string | undefined, rest: string[]) {
   else if (command === 'audit') { summary() }
   else if (command === 'check') { check() }
   else if (command === 'cleanup') { cleanup() }
-  else if (command === 'run') { try { await run() } finally { cleanup() } }
+  else if (command === 'run') {
+    // Ctrl+C or SIGTERM also deletes the sandbox and the provider holding the key.
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      process.once(signal, () => {
+        console.error(`\n${signal}: cleaning up`)
+        cleanup()
+        process.exit(130)
+      })
+    }
+    try { await run() } finally { cleanup() }
+  }
   else { console.error('usage: openclaw-demo.ts setup | web | ask ["<message>" | webhook] | allow <host> | audit | check | cleanup | run'); process.exitCode = 2 }
 }
 
