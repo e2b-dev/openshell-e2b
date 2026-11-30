@@ -1,5 +1,5 @@
-//
-//
+// Package the Linux driver, runtime and supervisor for the E2B templates.
+// The builder compiles the local driver and supplies patched or stock OpenShell binaries.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -71,6 +71,7 @@ async function main() {
 
     // Upload explicit paths to keep local credentials out of the builder.
     const tar = execFileSync('tar', ['-cf', '-', 'driver/Cargo.toml', 'driver/Cargo.lock', 'driver/src'])
+    // A reused builder can still contain the previous run's archive.
     const upload = `/tmp/driver-${Date.now()}.tar`
     await sbx.files.write(upload, tar.buffer.slice(tar.byteOffset, tar.byteOffset + tar.byteLength) as ArrayBuffer)
     await sbx.commands.run(`rm -rf /tmp/src/driver/src && mkdir -p /tmp/src && tar -xf ${upload} -C /tmp/src`, { timeoutMs: 60_000 })

@@ -1,11 +1,5 @@
-//! Both descriptors bind to the same fence evidence.
-//!
-//!                               E2bBoundarySpec
-//!                                       │  .provision()
-//!               ┌───────────────────────┴───────────────────────┐
-//!               ▼                                               ▼
-//!          BoundaryConfig                          SandboxRuntimeDescriptor
-//!
+//! Build the worker bootstrap and supervisor descriptor for one session.
+//! Both carry the same worker identity, resource claims and fence evidence.
 
 use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{CredentialEpoch, SessionRotation};
@@ -22,10 +16,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub const BOOTSTRAP_PATH: &str = "/.openshell/channel/sandbox/bootstrap.json";
+/// The worker runtime dials this local socket. The reverse tunnel forwards it to the supervisor.
 pub const CONTROL_SOCKET_PATH: &str = "/.openshell/channel/control/control.sock";
 pub const SERVER_CERT_PATH: &str = "/.openshell/channel/sandbox/server.crt";
 pub const SERVER_KEY_PATH: &str = "/.openshell/channel/sandbox/server.key";
 
+/// Supervisor loopback endpoint for connections forwarded from the worker socket.
 pub const SUPERVISOR_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 17000);
 
@@ -55,6 +51,7 @@ impl E2bFenceEvidence<'_> {
     }
 }
 
+/// Inputs for one worker and one launch generation.
 pub struct E2bBoundarySpec {
     pub boundary_id: String,
     pub generation: String,
@@ -65,13 +62,18 @@ pub struct E2bBoundarySpec {
     pub verification_keys: Vec<GatewayVerificationKey>,
     pub e2b_sandbox_id: String,
     pub template: String,
+    /// Interfaces observed inside the worker runtime's network namespace.
     pub fenced_interfaces: Vec<String>,
+    /// Whether the worker was created with E2B internet access disabled.
     pub host_egress_denied: bool,
+    /// Trust anchor and server name the supervisor uses to verify the worker.
     pub supervisor_tls: SandboxTlsClientConfig,
     pub workload_identity: ResolvedWorkloadIdentity,
+    /// Environment passed to the workload after reserved names are removed.
     pub child_env: HashMap<String, String>,
 }
 
+/// Matching launch documents installed on opposite sides of the tunnel.
 pub struct Provisioned {
     pub boundary_config: BoundaryConfig,
     pub runtime_descriptor: SandboxRuntimeDescriptor,

@@ -196,8 +196,7 @@ network_policies:
       assert.equal(leftover, 0, 'VMs of a sandbox deleted during create must be rolled back')
       const listed = await os(['sandbox', 'list'])
       assert(!listed.split('\n').some(l => l.startsWith(racer + ' ')), 'Deleted sandbox must not remain listed')
-      // The v0.1.9 gateway holds the delete until the create returns, so this
-      // checks the end result, not the driver's cancel path (unit-tested).
+      // The gateway waits for create to finish, so this checks eventual cleanup.
       pass(`Delete issued mid-create (${allocated} VM allocated): no VMs left behind`)
     }
     if (keep) {
