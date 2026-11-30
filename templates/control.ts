@@ -1,13 +1,9 @@
-// The shared control VM: OpenShell gateway + our compute driver.
 //
 //   /opt/openshell-e2b/bin/openshell-gateway     NVIDIA gateway, stock release
 //   /opt/openshell-e2b/bin/openshell-driver-e2b  our driver (dist/)
-//   /opt/openshell-e2b/bin/wstunnel              tunnel server for the laptop and the supervisors
-//   /opt/openshell-e2b/node/                     Node 24 (runs the TypeScript helper directly)
-//   /opt/openshell-e2b/helper/                   e2b-helper.ts + the E2B SDK
 //
 // Nothing secret is baked in: certificates, the E2B API key and the gateway
-// config are created per VM by scripts/connect.ts.
+// config are provisioned per VM.
 //
 // Build after `npm run build:binaries`:  npm run template:control
 import { Template, defaultBuildLogger } from 'e2b'

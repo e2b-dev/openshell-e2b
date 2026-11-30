@@ -1,20 +1,5 @@
-//! The `ComputeDriver` gRPC service: the list of questions the gateway can ask us.
-//!
-//! NVIDIA defines the questions in `proto/compute_driver.proto`. Their build
-//! turns that file into a Rust trait (`ComputeDriver`), and we answer each
-//! question by implementing one method of it:
-//!
-//!   gateway asks                      we answer
-//!   ──────────────────────────────    ─────────────────────────────────────────
-//!   `GetCapabilities`  "who are you?"   name, version, rules we accept        ✅
-//!   `ValidateSandboxCreate`             "fine"                                ✅
-//!   `CreateSandbox`                     E2B box + fence + runtime + supervisor ✅ (lifecycle.rs)
-//!   Get / List / `WatchSandboxes`       from our in-memory table              ✅
-//!   `DeleteSandbox`                     stop supervisor + tunnel, kill E2B box ✅
-//!   Stop / Start / Suspend            "not implemented yet"                 ⏳
-//!
-//! State lives in memory. If the driver restarts, it forgets its sandboxes
-//! (the E2B boxes stay tagged with metadata, so they can be found and cleaned).
+//! Serve the gateway's compute RPCs and publish changes to sandbox records.
+//! Records live in memory. Owner tags let the driver reap leftover VMs on restart.
 
 use crate::lifecycle::{self, Config, Running};
 use futures::Stream;
@@ -45,24 +30,21 @@ use tonic::{Request, Response, Status};
 pub const DRIVER_NAME: &str = "e2b";
 const IMPLEMENTATION: &str = "e2b-dev/openshell-driver-e2b";
 
-/// State shared by the gRPC handlers, the driver-owned create/delete tasks,
-/// the health loop and the shutdown path.
+/// The RPC handlers, health monitor and shutdown path share these records.
 #[derive(Clone)]
 pub struct Shared {
     pub cfg: Config,
-    /// `OpenShell` sandbox id → running sandbox.
+    /// Keyed by the gateway sandbox ID, which spans both E2B VMs.
     pub sandboxes: Arc<Mutex<HashMap<String, Running>>>,
-    /// Creates in flight (rejects duplicate creates; lets delete cancel one).
-    /// Lock order: `pending` before `sandboxes`.
+    /// Sandbox ids with a create in flight (rejects duplicate creates).
+    /// Acquire this lock before the sandbox table lock.
     pub pending: Arc<Mutex<HashMap<String, PendingCreate>>>,
-    /// VMs whose rollback failed (VM id → sandbox id); the health loop keeps
-    /// retrying the kill. Until they are gone, delete stays retryable and a
-    /// new create for that sandbox is refused.
+    /// VM IDs retained for cleanup after a failed rollback.
+    /// VM IDs and sweep keys map to the sandbox ID reserved for cleanup.
     pub leaked: Arc<Mutex<HashMap<String, String>>>,
-    /// Sweep keys in `leaked` and the time before which they must stay, even
-    /// after a sweep finds nothing (E2B may still create a VM).
+    /// Earliest time a final tag sweep can start for each key.
     pub sweep_until: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
-    /// Set by shutdown under the `pending` lock: no new creates after that.
+    /// Set under the pending lock to close admission before shutdown takes its snapshot.
     pub stopping: Arc<AtomicBool>,
     /// Fan-out of changes to every open `WatchSandboxes` stream.
     pub events: broadcast::Sender<WatchSandboxesEvent>,
@@ -77,31 +59,22 @@ impl Shared {
     }
 }
 
-/// A create that has not finished. The entry stays until the create is
-/// published or fully rolled back, so its VMs are always tracked somewhere:
-/// here, in the sandbox table, or in the leaked set.
+/// Reserves the sandbox ID until publication or rollback finishes.
 pub struct PendingCreate {
-    /// Delete or shutdown sends `true`. Provisioning stops at its next step
-    /// and rolls its VMs back instead of publishing them.
     pub cancel: watch::Sender<bool>,
-    /// `Some` once the create has finished.
     pub done: watch::Receiver<Option<Cleanup>>,
 }
 
-/// How a create that was not published ended: `Ok(n)` when none of its VMs
-/// remain (`n` of them were removed by the rollback), `Err` when some may
-/// remain (they are in the leaked set, retried by the health loop).
+/// Success counts VMs removed by rollback. An error means cleanup may still be needed.
 pub type Cleanup = Result<usize, String>;
 
 impl PendingCreate {
-    /// Cancel and return a handle to wait for the outcome.
     pub fn cancel(&self) -> watch::Receiver<Option<Cleanup>> {
         self.cancel.send_replace(true);
         self.done.clone()
     }
 }
 
-/// Wait for a cancelled create to finish and report whether its VMs are gone.
 pub async fn wait_cancelled(mut done: watch::Receiver<Option<Cleanup>>) -> Cleanup {
     done.wait_for(Option::is_some).await.map_or_else(
         |_| Err("create task ended without reporting its outcome".to_owned()),
@@ -109,9 +82,6 @@ pub async fn wait_cancelled(mut done: watch::Receiver<Option<Cleanup>>) -> Clean
     )
 }
 
-/// One create, start to finish, in a driver-owned task: provision, then
-/// publish it or (cancelled, failed, panicked) roll it back, and wake any
-/// delete or shutdown waiting on it.
 async fn run_create(
     shared: Shared,
     sandbox: openshell_core::proto::compute::v1::DriverSandbox,
@@ -120,8 +90,7 @@ async fn run_create(
 ) -> Result<String, String> {
     let id = sandbox.id.clone();
     let allocations = lifecycle::Allocations::default();
-    // The create runs in its own task. If it panics, this task still
-    // knows every VM it allocated and finishes the cleanup.
+    // A separate task lets us recover the recorded VM IDs after a panic.
     let work = {
         let (cfg, sandbox, allocations) =
             (shared.cfg.clone(), sandbox.clone(), allocations.clone());
@@ -133,14 +102,12 @@ async fn run_create(
         Ok(result) => result,
         Err(panic) => Err(roll_back_panicked(&shared.cfg, &id, &allocations, &panic).await),
     };
-    // Decide under the `pending` lock, so a delete sees this sandbox
-    // either as pending or in the table, never as neither.
+    // Hold the reservation through publication so delete sees the pending or running sandbox.
     let mut pending = shared.pending.lock().await;
     let cancelled = pending.get(&id).is_some_and(|p| *p.cancel.borrow());
     let (outcome, cleanup) = match result {
         Ok(running) if cancelled => {
-            // Cancelled after provisioning finished: never publish.
-            // The pending entry stays while the rollback runs.
+            // Keep the reservation while rollback runs without the lock.
             drop(pending);
             let ids = [running.e2b_id, running.supervisor_id];
             let cleanup = lifecycle::delete(&shared.cfg, &id, &ids[0], &ids[1]).await;
@@ -171,9 +138,7 @@ async fn run_create(
             (Ok(runtime_identity), Ok(0))
         }
         Err(error) => {
-            // lifecycle::create already rolled back; anything it could
-            // not kill, or could not look up, is handed to the health
-            // loop before we let go of the reservation.
+            // Record unfinished cleanup before releasing the sandbox ID.
             let mut leaked = shared.leaked.lock().await;
             let cleanup = if error.leaked_boxes.is_empty() && !error.sweep_pending {
                 Ok(error.removed)
@@ -203,8 +168,7 @@ async fn run_create(
             (Err(error.message), cleanup)
         }
     };
-    // A delete cancelled this create and VMs were really removed:
-    // tell watchers before the id can be created again.
+    // Notify watchers before another create can reuse the ID.
     if cancelled && matches!(cleanup, Ok(removed) if removed > 0) {
         shared.announce(Payload::Deleted(WatchSandboxesDeletedEvent {
             sandbox_id: id.clone(),
@@ -212,13 +176,10 @@ async fn run_create(
     }
     pending.remove(&id);
     drop(pending);
-    // Wake any delete or shutdown waiting for this create.
     done_tx.send_replace(Some(cleanup));
     outcome
 }
 
-/// The create task panicked: kill what it recorded, and sweep by tag in case
-/// an E2B create call was still in flight.
 async fn roll_back_panicked(
     cfg: &Config,
     sandbox_id: &str,
@@ -232,7 +193,7 @@ async fn roll_back_panicked(
     if let Ok(removed) = lifecycle::sweep(cfg, sandbox_id).await {
         error.removed += removed;
     }
-    // An E2B create may have been in flight when the task panicked.
+    // The task may have panicked before E2B returned a VM ID.
     error.sweep_pending = true;
     error
 }
@@ -285,16 +246,10 @@ impl E2bDriver {
             driver_name: DRIVER_NAME.to_string(),
             driver_version: env!("CARGO_PKG_VERSION").to_string(),
             default_image: self.cfg.template.clone(),
-            // True would make the gateway stop every running sandbox on its
-            // shutdown and start them again on startup. Stop/Start are not
-            // implemented yet, so a gateway restart would fail them. With
-            // false, a gateway-only restart finds the pairs again through
-            // List/Watch; a driver restart reaps its VMs and the gateway
-            // prunes the missing records. Revisit with stop/start (step 2).
+            // Keep VMs running across gateway restarts while Stop and Start are unsupported.
             gateway_manages_lifecycle: false,
             supports_sandbox_authentication: false,
-            // "Ready" is declared by the gateway when the supervisor connects,
-            // not by us. That's the safer choice: ready means policed.
+            // The gateway waits for the supervisor connection to declare runtime readiness.
             driver_reports_runtime_readiness: false,
             resource_capabilities: None,
             rootfs_tar_staging_dir: String::new(),
@@ -366,9 +321,7 @@ impl ComputeDriver for E2bDriver {
             .get(&id)
             .map(|running| running.sandbox.clone());
         let Some(sandbox) = running else {
-            // VMs of this sandbox may still exist (failed rollback, or a
-            // sweep in its grace period). NOT_FOUND would make the gateway
-            // drop its record after a retryable delete; say "retry" instead.
+            // NotFound would let the gateway forget a sandbox that still needs cleanup.
             if self.shared.leaked.lock().await.values().any(|s| s == &id) {
                 return Err(Status::unavailable(
                     "sandbox VMs are still being removed; retry",
@@ -404,8 +357,7 @@ impl ComputeDriver for E2bDriver {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(None);
         {
-            // Reserve the id: a second create for the same sandbox is rejected
-            // instead of allocating another VM and overwriting the record.
+            // Reserve the ID before allocation so concurrent creates cannot launch two pairs.
             let mut pending = self.shared.pending.lock().await;
             if self.shared.stopping.load(Ordering::SeqCst) {
                 return Err(Status::unavailable("driver is stopping"));
@@ -428,8 +380,7 @@ impl ComputeDriver for E2bDriver {
                 },
             );
         }
-        // The work runs in a driver-owned task: if the gateway cancels this
-        // request, provisioning still finishes (and is tracked) or rolls back.
+        // Provisioning must finish or roll back even if the gateway cancels the RPC.
         let shared = self.shared.clone();
         let task = tokio::spawn(run_create(shared, sandbox, cancel_rx, done_tx));
         let runtime_identity = task
@@ -471,8 +422,6 @@ impl ComputeDriver for E2bDriver {
         request: Request<DeleteSandboxRequest>,
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
         let id = request.into_inner().sandbox_id;
-        // A create still in flight: cancel it, and wait until it has rolled
-        // back. It never reaches the table, so there is nothing else to do.
         let in_flight = self
             .shared
             .pending
@@ -481,8 +430,6 @@ impl ComputeDriver for E2bDriver {
             .get(&id)
             .map(PendingCreate::cancel);
         if let Some(done) = in_flight {
-            // `deleted` says whether this request removed a platform resource:
-            // false when the create had not allocated anything yet.
             return match wait_cancelled(done).await {
                 Ok(removed) => Ok(Response::new(DeleteSandboxResponse {
                     deleted: removed > 0,
@@ -498,7 +445,6 @@ impl ComputeDriver for E2bDriver {
             let mut table = self.sandboxes.lock().await;
             let Some(running) = table.get_mut(&id) else {
                 drop(table);
-                // Not running, but VMs from a failed rollback may remain.
                 if self.shared.leaked.lock().await.values().any(|s| s == &id) {
                     return Err(Status::unavailable(
                         "delete not confirmed, retry: VMs are still being removed",
@@ -552,8 +498,7 @@ impl ComputeDriver for E2bDriver {
             .await
             .map_err(|e| Status::internal(format!("delete task failed: {e}")))?
             .map_err(|e| Status::unavailable(format!("delete not confirmed, retry: {e}")))?;
-        // The record is gone either way; `deleted` says whether this request
-        // removed a VM (both may already have expired).
+        // Both VMs may already have expired when the record is removed.
         Ok(Response::new(DeleteSandboxResponse {
             deleted: removed > 0,
         }))
@@ -565,9 +510,7 @@ impl ComputeDriver for E2bDriver {
         &self,
         _request: Request<WatchSandboxesRequest>,
     ) -> Result<Response<Self::WatchSandboxesStream>, Status> {
-        // Subscribe and snapshot under the same lock that create/delete hold
-        // while announcing: no event can slip between the snapshot and the
-        // live stream.
+        // Hold the writers' lock across subscription and snapshot so no update falls between them.
         let table = self.sandboxes.lock().await;
         let subscription = self.events.subscribe();
         let current: Vec<_> = table
@@ -581,9 +524,7 @@ impl ComputeDriver for E2bDriver {
             })
             .collect();
         drop(table);
-        // If this watcher falls too far behind, end the stream with an error
-        // instead of silently skipping events; the gateway re-subscribes and
-        // gets a fresh snapshot.
+        // A lagging watcher needs a fresh snapshot to recover missed updates.
         let live = BroadcastStream::new(subscription).map(|event| {
             event.map_err(|_| {
                 Status::aborted("watch fell behind; re-subscribe for a fresh snapshot")
@@ -632,7 +573,6 @@ mod tests {
         })
     }
 
-    /// Register a fake in-flight create; returns its cancel receiver and done sender.
     async fn in_flight(
         driver: &E2bDriver,
     ) -> (watch::Receiver<bool>, watch::Sender<Option<super::Cleanup>>) {
@@ -670,7 +610,6 @@ mod tests {
         let (mut cancel, done) = in_flight(&driver).await;
         let first = delete(&driver);
         let second = delete(&driver);
-        // Both deletes cancel the create, then wait for its outcome.
         tokio::time::timeout(std::time::Duration::from_secs(5), cancel.wait_for(|c| *c)).await??;
         tokio::task::yield_now().await;
         assert!(!first.is_finished() && !second.is_finished());
@@ -696,7 +635,6 @@ mod tests {
             .err()
             .ok_or("delete must stay retryable")?;
         assert_eq!(status.code(), tonic::Code::Unavailable);
-        // Once the health loop has killed the VM, delete reports it gone.
         driver.shared.leaked.lock().await.remove("vm-1");
         assert!(!delete(&driver).await??.into_inner().deleted);
         Ok(())
@@ -753,7 +691,6 @@ mod tests {
         .ok_or("the task must panic")?;
         let error = super::roll_back_panicked(&cfg, "sbx", &allocations, &panicked).await;
         assert!(error.message.contains("panic"));
-        // An E2B create may have been in flight: the sweep stays pending.
         assert!(error.leaked_boxes.is_empty() && error.sweep_pending);
         let log = std::fs::read_to_string(dir.join("calls.jsonl"))?;
         assert!(log.contains(r#""op": "kill", "sandboxId": "worker-vm""#));
@@ -783,14 +720,11 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_mins(1),
             );
         }
-        // E2B finishes the create only now.
         std::fs::write(dir.join("listed.json"), r#"[{"sandboxId": "late-vm"}]"#)?;
         crate::health::retry_leaked(&driver.shared).await;
         let log = std::fs::read_to_string(dir.join("calls.jsonl"))?;
         assert!(log.contains(r#""op": "kill", "sandboxId": "late-vm""#));
-        // Still in its grace period: the sweep entry stays, the id stays blocked.
         assert!(driver.shared.leaked.lock().await.contains_key(&key));
-        // Grace over: the next successful sweep drops it.
         if let Ok(mut until) = driver.shared.sweep_until.lock() {
             until.insert(key.clone(), std::time::Instant::now());
         }

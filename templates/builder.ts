@@ -1,4 +1,3 @@
-// openshell-builder: 8 vCPU / 8 GB VM with Rust 1.95 for building OpenShell and our E2B driver.
 import { Template, defaultBuildLogger } from 'e2b'
 import { TEMPLATES } from '../scripts/openshell.ts'
 

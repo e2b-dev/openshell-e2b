@@ -1,19 +1,10 @@
-// openshell.ts: the one place that says which OpenShell this repo builds against.
-//
-// Bumping OpenShell = edit OPENSHELL_VERSION and the three crate tags in
-// driver/Cargo.toml (build:binaries refuses to run if they disagree), then
-// rebuild the binaries and templates.
+// Share the OpenShell release, build variant and template names across scripts.
+// Templates consume the binaries staged under the selected release tag.
 import { readFileSync } from 'node:fs'
 
 export const OPENSHELL_TAG = readFileSync(new URL('../OPENSHELL_VERSION', import.meta.url), 'utf8').trim()
 export const OPENSHELL_RELEASE = `https://github.com/NVIDIA/OpenShell/releases/download/${OPENSHELL_TAG}`
 
-// Demo-only: E2B guests run Linux 6.1 (Landlock ABI v2) and OpenShell
-// requires ABI v3. When on (the default until E2B ships a newer guest kernel),
-// build:binaries compiles the supervisor and runtime with
-// patches/landlock-abi2.patch. Set OPENSHELL_LANDLOCK_ABI2=0 to use NVIDIA's
-// stock release binaries instead (also false/no/off). Anything else is
-// rejected, so a typo cannot silently select the relaxed build.
 function parseSwitch(name: string, value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback
   const v = value.trim().toLowerCase()
@@ -21,26 +12,21 @@ function parseSwitch(name: string, value: string | undefined, fallback: boolean)
   if (['0', 'false', 'no', 'off'].includes(v)) return false
   throw new Error(`${name}=${value} is not a switch value; use 1/true/yes/on or 0/false/no/off`)
 }
+// The demo patch allows the runtime and supervisor to run on Landlock ABI v2 guests.
 export const LANDLOCK_ABI2 = parseSwitch('OPENSHELL_LANDLOCK_ABI2', process.env.OPENSHELL_LANDLOCK_ABI2, true)
 
-/**
- * Shell command (Linux, in a builder or template) that downloads one NVIDIA
- * release archive, checks it against the release's SHA-256 manifest, and
- * extracts it into `dir` (only `member`, when given).
- */
+// Check the named asset against the release manifest before extracting it.
 export function verifiedRelease(asset: string, manifest: string, dir: string, member = ''): string {
   return `(d=$(mktemp -d) && cd $d && curl -fsSLO ${OPENSHELL_RELEASE}/${asset} && ` +
     `curl -fsSL ${OPENSHELL_RELEASE}/${manifest} | awk -v a=${asset} '$2==a' | grep . | sha256sum -c - && ` +
     `tar xzf ${asset} -C ${dir} ${member} && rm -rf $d)`
 }
 
-// Where build:binaries puts the Linux binaries the templates copy in.
 export const DIST = `dist/${OPENSHELL_TAG}`
 
 export const WSTUNNEL_LINUX =
   'https://github.com/erebe/wstunnel/releases/download/v11.0.0/wstunnel_11.0.0_linux_amd64.tar.gz'
 
-// E2B template names. One task = one supervisor VM + one worker VM.
 export const TEMPLATES = {
   builder: 'openshell-builder',
   control: 'openshell-control-separated',
