@@ -1,20 +1,5 @@
-//! The `ComputeDriver` gRPC service: the list of questions the gateway can ask us.
-//!
-//! NVIDIA defines the questions in `proto/compute_driver.proto`. Their build
-//! turns that file into a Rust trait (`ComputeDriver`), and we answer each
-//! question by implementing one method of it:
-//!
-//!   gateway asks                      we answer
-//!   ──────────────────────────────    ─────────────────────────────────────────
-//!   `GetCapabilities`  "who are you?"   name, version, rules we accept        ✅
-//!   `ValidateSandboxCreate`             "fine"                                ✅
-//!   `CreateSandbox`                     E2B box + fence + runtime + supervisor ✅ (lifecycle.rs)
-//!   Get / List / `WatchSandboxes`       from our in-memory table              ✅
-//!   `DeleteSandbox`                     stop supervisor + tunnel, kill E2B box ✅
-//!   Stop / Start                      "not implemented yet"                 ⏳
-//!
-//! State lives in memory. If the driver restarts, it forgets its sandboxes
-//! (the E2B boxes stay tagged with metadata, so they can be found and cleaned).
+//! Serve the gateway's compute RPCs and publish changes to sandbox records.
+//! Records live in memory. Owner tags let the driver reap leftover VMs on restart.
 
 use crate::lifecycle::{self, Config, Running};
 use futures::Stream;
@@ -27,10 +12,10 @@ use openshell_core::proto::compute::v1::{
     DeleteWorkspaceResponse, EnsureWorkspaceRequest, EnsureWorkspaceResponse,
     GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
     ListSandboxesRequest, ListSandboxesResponse, StartSandboxRequest, StartSandboxResponse,
-    StopSandboxRequest, StopSandboxResponse, ValidateSandboxCreateRequest,
-    ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent, WatchSandboxesEvent,
-    WatchSandboxesRequest, WatchSandboxesSandboxEvent, compute_driver_server::ComputeDriver,
-    watch_sandboxes_event::Payload,
+    StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
+    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent,
+    WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
+    compute_driver_server::ComputeDriver, watch_sandboxes_event::Payload,
 };
 use openshell_core::resource_admission::{DriverAdmissionConfig, ResourceAdmissionConfig};
 use std::collections::{HashMap, HashSet};
@@ -42,18 +27,17 @@ use tokio_stream::wrappers::BroadcastStream;
 use tonic::{Request, Response, Status};
 
 pub const DRIVER_NAME: &str = "e2b";
-const IMPLEMENTATION: &str = "sudolabs/openshell-driver-e2b";
+const IMPLEMENTATION: &str = "e2b-dev/openshell-driver-e2b";
 
-/// State shared by the gRPC handlers, the driver-owned create/delete tasks,
-/// the health loop and the shutdown path.
+/// The RPC handlers, health monitor and shutdown path share these records.
 #[derive(Clone)]
 pub struct Shared {
     pub cfg: Config,
-    /// `OpenShell` sandbox id → running sandbox.
+    /// Keyed by the gateway sandbox ID, which spans both E2B VMs.
     pub sandboxes: Arc<Mutex<HashMap<String, Running>>>,
     /// Sandbox ids with a create in flight (rejects duplicate creates).
     pub pending: Arc<Mutex<HashSet<String>>>,
-    /// E2B boxes whose rollback failed; the health loop keeps retrying the kill.
+    /// VM IDs retained for cleanup after a failed rollback.
     pub leaked: Arc<Mutex<HashSet<String>>>,
     /// Fan-out of changes to every open `WatchSandboxes` stream.
     pub events: broadcast::Sender<WatchSandboxesEvent>,
@@ -114,11 +98,10 @@ impl E2bDriver {
             driver_name: DRIVER_NAME.to_string(),
             driver_version: env!("CARGO_PKG_VERSION").to_string(),
             default_image: self.cfg.template.clone(),
-            // The gateway decides when to create/stop/delete; we just do it.
-            gateway_manages_lifecycle: true,
+            // Keep VMs running across gateway restarts while Stop and Start are unsupported.
+            gateway_manages_lifecycle: false,
             supports_sandbox_authentication: false,
-            // "Ready" is declared by the gateway when the supervisor connects,
-            // not by us. That's the safer choice: ready means policed.
+            // The gateway waits for the supervisor connection to declare runtime readiness.
             driver_reports_runtime_readiness: false,
             resource_capabilities: None,
             rootfs_tar_staging_dir: String::new(),
@@ -216,8 +199,7 @@ impl ComputeDriver for E2bDriver {
         lifecycle::check_supported(&self.cfg, &sandbox).map_err(Status::invalid_argument)?;
         let id = sandbox.id.clone();
         {
-            // Reserve the id: a second create for the same sandbox is rejected
-            // instead of allocating another VM and overwriting the record.
+            // Reserve the ID before allocation so concurrent creates cannot launch two pairs.
             let mut pending = self.shared.pending.lock().await;
             if pending.contains(&id) || self.sandboxes.lock().await.contains_key(&id) {
                 return Err(Status::already_exists(
@@ -226,8 +208,7 @@ impl ComputeDriver for E2bDriver {
             }
             pending.insert(id.clone());
         }
-        // The work runs in a driver-owned task: if the gateway cancels this
-        // request, provisioning still finishes (and is tracked) or rolls back.
+        // Provisioning must finish or roll back even if the gateway cancels the RPC.
         let shared = self.shared.clone();
         let task = tokio::spawn(async move {
             let result = lifecycle::create(&shared.cfg, &sandbox).await;
@@ -274,6 +255,15 @@ impl ComputeDriver for E2bDriver {
     ) -> Result<Response<StartSandboxResponse>, Status> {
         Err(Status::unimplemented(
             "e2b driver: start not implemented yet",
+        ))
+    }
+
+    async fn suspend_sandbox(
+        &self,
+        _request: Request<SuspendSandboxRequest>,
+    ) -> Result<Response<SuspendSandboxResponse>, Status> {
+        Err(Status::unimplemented(
+            "e2b driver: suspend not implemented yet",
         ))
     }
 
@@ -343,9 +333,7 @@ impl ComputeDriver for E2bDriver {
         &self,
         _request: Request<WatchSandboxesRequest>,
     ) -> Result<Response<Self::WatchSandboxesStream>, Status> {
-        // Subscribe and snapshot under the same lock that create/delete hold
-        // while announcing: no event can slip between the snapshot and the
-        // live stream.
+        // Hold the writers' lock across subscription and snapshot so no update falls between them.
         let table = self.sandboxes.lock().await;
         let subscription = self.events.subscribe();
         let current: Vec<_> = table
@@ -359,9 +347,7 @@ impl ComputeDriver for E2bDriver {
             })
             .collect();
         drop(table);
-        // If this watcher falls too far behind, end the stream with an error
-        // instead of silently skipping events; the gateway re-subscribes and
-        // gets a fresh snapshot.
+        // A lagging watcher needs a fresh snapshot to recover missed updates.
         let live = BroadcastStream::new(subscription).map(|event| {
             event.map_err(|_| {
                 Status::aborted("watch fell behind; re-subscribe for a fresh snapshot")

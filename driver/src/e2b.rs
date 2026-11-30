@@ -1,10 +1,5 @@
-//! Thin client for E2B: runs `node e2b-helper.mjs <op>` with a JSON request.
-//!
-//!   Rust (this file) ──JSON on stdin──► e2b-helper.mjs ──E2B SDK──► E2B
-//!                    ◄─JSON on stdout──
-//!
-//! The helper uses E2B's official JS SDK, so this file only has to shuttle JSON.
-//! Every call is a fresh short-lived Node process: simple and stateless.
+//! Run one Node helper process per E2B operation.
+//! Each call sends JSON on stdin and reads one JSON reply from stdout.
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -18,6 +13,7 @@ pub struct E2b {
     pub helper: PathBuf,
 }
 
+/// Connection details and creation settings returned by the helper.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Created {
@@ -26,6 +22,8 @@ pub struct Created {
     pub traffic_access_token: String,
     /// Public hostname for port 9000, e.g. `9000-<id>.e2b.app`.
     pub host9000: String,
+    /// Egress option sent at creation. The driver uses it as fence evidence.
+    pub allow_internet_access: bool,
 }
 
 #[derive(Debug, Deserialize)]

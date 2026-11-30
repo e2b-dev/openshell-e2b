@@ -1,7 +1,16 @@
-//! One task = a supervisor microVM plus a worker microVM.
-//! The shared gateway/driver owns both lifecycles; no task processes run here.
-//! E2B denies worker egress outside the guest. `OpenShell` keeps its runtime
-//! fence and session-authenticated channel inside that boundary.
+//! Create and tear down one supervisor VM and one worker VM per task.
+//! The supervisor opens a reverse tunnel to the worker. The runtime reaches
+//! the supervisor through a local socket even with internet access disabled.
+//!
+//! ```text
+//! control VM: gateway + this driver
+//!      ▲ wss :9000
+//! A (supervisor): openshell-supervisor listens on 127.0.0.1:17000
+//!      │ wss :9000, reverse tunnel opened by A
+//!      ▼
+//! B (worker): wstunnel server (uid 1501) ── control.sock
+//!      openshell-sandbox (uid 1500) dials control.sock; B has no egress
+//! ```
 
 use crate::boundary::{self, E2bBoundarySpec};
 use crate::e2b::E2b;
@@ -14,44 +23,45 @@ use openshell_sandbox_backend::boundary_protocol::{
 };
 use rand::RngCore;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
 
+// These UIDs must match the accounts in the worker template.
 const WORKLOAD_UID: u32 = 1500;
-/// Port inside the agent box that E2B's proxy exposes (tunnel server).
+const TUNNEL_UID: u32 = 1501;
+// E2B routes the worker's private tunnel hostname to this guest port.
 const TUNNEL_PORT: u16 = 9000;
-/// socat inside the agent box: TCP 127.0.0.1:7000 → control.sock.
-const SOCAT_PORT: u16 = 7000;
 const DIR: &str = "/run/openshell-task";
+const TUNNEL_DIR: &str = "/run/openshell-tunnel";
 
-/// Everything the driver needs to know about its surroundings.
+/// Control-plane settings shared across task launches.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Worker template used to resolve the workload identity.
     pub template: String,
     pub e2b: E2b,
     pub supervisor_template: String,
+    /// File containing the private gateway tunnel address and credentials.
     pub gateway_tunnel: PathBuf,
     pub gateway_endpoint: String,
-    /// Client cert the supervisor uses to reach the gateway with mutual TLS.
+    /// Supervisors verify the gateway with this CA and authenticate with a launch JWT.
     pub gateway_ca: PathBuf,
-    pub gateway_cert: PathBuf,
-    pub gateway_key: PathBuf,
+    /// Metadata value that scopes VM discovery and cleanup to this driver.
     pub owner: String,
 }
 
 /// Both microVMs belong to exactly one `OpenShell` sandbox.
 pub struct Running {
     pub sandbox: DriverSandbox,
+    /// Worker VM ID reported to the gateway as the runtime identity.
     pub e2b_id: String,
     pub supervisor_id: String,
-    /// A delete is in progress; the record stays visible until E2B confirms.
+    /// Keep the record visible until both VM deletions succeed.
     pub deleting: bool,
 }
 
-/// Why a create failed, and the E2B box it could not roll back (if any), so
-/// the caller can keep retrying that kill instead of losing track of it.
+/// A provisioning failure and any VMs that still need cleanup.
 pub struct CreateError {
     pub message: String,
     pub leaked_boxes: Vec<String>,
@@ -66,8 +76,7 @@ impl From<String> for CreateError {
     }
 }
 
-/// Flip Ready to False with a reason. Returns true if anything changed, so the
-/// caller only announces real transitions (not the same problem every 5 s).
+/// Mark the sandbox unready. Repeated reports with the same reason return false.
 pub fn mark_not_ready(running: &mut Running, reason: &str, message: &str) -> bool {
     let already = running
         .sandbox
@@ -152,8 +161,7 @@ pub async fn create(cfg: &Config, sandbox: &DriverSandbox) -> Result<Running, Cr
         .as_ref()
         .ok_or_else(|| String::from("sandbox spec is required"))?;
 
-    // 1. The gateway's launch authentication: JWTs for the supervisor, and the
-    //    session id + gateway public keys for the sandbox.
+    // Validate launch credentials before allocating either VM.
     let auth: SandboxLaunchAuthentication = serde_json::from_slice(&spec.launch_authentication)
         .map_err(|e| format!("decode launch authentication: {e}"))?;
     auth.validate()
@@ -170,7 +178,6 @@ pub async fn create(cfg: &Config, sandbox: &DriverSandbox) -> Result<Running, Cr
             "openshell.ai/role": role,
         })
     };
-    // Create B first, then A. Every failure rolls back everything allocated.
     let worker = cfg
         .e2b
         .create(&cfg.template, metadata("worker"), false)
@@ -238,8 +245,7 @@ async fn provision_and_start(
 ) -> Result<(), String> {
     let e2b_id = boxed.sandbox_id.as_str();
 
-    // 3. Build the fence now (idempotent; launch-sandbox.sh checks it again)
-    //    and read back what's inside it. That observation is our evidence.
+    // Read the live interface list for the evidence. The launcher checks it again before exec.
     let fence = cfg
         .e2b
         .run_ok(e2b_id, "ip netns add os 2>/dev/null; ip -n os link set lo up && ip -n os -o link show | awk -F': ' '{print $2}'", "root")
@@ -255,7 +261,6 @@ async fn provision_and_start(
         ));
     }
 
-    // 4. This session's TLS identity + both papers, via NVIDIA's functions.
     let tls = generate_sandbox_tls_material(session_id).map_err(|e| e.to_string())?;
     let verification_keys = auth
         .verification_keys
@@ -268,7 +273,6 @@ async fn provision_and_start(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let supervisor_connect = SocketAddr::from(([127, 0, 0, 1], 17000));
     let identity = ResolvedWorkloadIdentity::new(
         WORKLOAD_UID,
         WORKLOAD_UID,
@@ -288,7 +292,7 @@ async fn provision_and_start(
         e2b_sandbox_id: e2b_id.to_string(),
         template: cfg.template.clone(),
         fenced_interfaces,
-        supervisor_connect,
+        host_egress_denied: !boxed.allow_internet_access,
         supervisor_tls: SandboxTlsClientConfig {
             server_name: tls.server_name.clone(),
             trust_anchor_pem: tls.trust_anchor_pem.clone(),
@@ -299,7 +303,6 @@ async fn provision_and_start(
     .provision()
     .map_err(|e| e.to_string())?;
 
-    // 5. Write the agent side's papers, readable only by uid 1500.
     let bootstrap = papers.boundary_config.encode().map_err(|e| e.to_string())?;
     for (path, bytes) in [
         (boundary::BOOTSTRAP_PATH, bootstrap.as_slice()),
@@ -321,7 +324,6 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 6. Start OpenShell's runtime inside the fence (see launch-sandbox.sh).
     cfg.e2b
         .run_background(
             e2b_id,
@@ -330,17 +332,29 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 7. Tunnel 2, server side. socat turns the Unix socket into a local TCP
-    //    port; wstunnel exposes only that port, only on a random path.
+    // Root owns the live rules. A separate tunnel UID keeps the workload from signaling the server.
     let path_secret = random_hex(16);
+    let rules = tunnel_rules(&path_secret);
     cfg.e2b
-        .run_background(
+        .run_ok(
             e2b_id,
-            &format!(
-                "for i in $(seq 50); do [ -S {sock} ] && break; sleep 0.2; done; [ -S {sock} ] || exit 1; \
-                 exec socat TCP-LISTEN:{SOCAT_PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:{sock} > /tmp/socat.log 2>&1",
-                sock = boundary::CONTROL_SOCKET_PATH
-            ),
+            &format!("install -d -m 0750 -o root -g {TUNNEL_UID} {TUNNEL_DIR}"),
+            "root",
+        )
+        .await?;
+    cfg.e2b
+        .write(
+            e2b_id,
+            &format!("{TUNNEL_DIR}/rules.yaml"),
+            rules.as_bytes(),
+            "root",
+            Some(0o640),
+        )
+        .await?;
+    cfg.e2b
+        .run_ok(
+            e2b_id,
+            &format!("chown root:{TUNNEL_UID} {TUNNEL_DIR}/rules.yaml"),
             "root",
         )
         .await?;
@@ -348,14 +362,25 @@ async fn provision_and_start(
         .run_background(
             e2b_id,
             &format!(
-                "exec /opt/openshell/wstunnel server ws://0.0.0.0:{TUNNEL_PORT} --restrict-to 127.0.0.1:{SOCAT_PORT} \
-                 --restrict-http-upgrade-path-prefix {path_secret} > /tmp/wstunnel.log 2>&1"
+                "exec setpriv --reuid={TUNNEL_UID} --regid={TUNNEL_UID} --clear-groups --no-new-privs \
+                 sh -c 'umask 0007; exec /opt/openshell/wstunnel server ws://0.0.0.0:{TUNNEL_PORT} \
+                 --restrict-config {TUNNEL_DIR}/rules.yaml' > {TUNNEL_DIR}/wstunnel.log 2>&1"
+            ),
+            "root",
+        )
+        .await?;
+    cfg.e2b
+        .run_ok(
+            e2b_id,
+            &format!(
+                "for i in $(seq 50); do ss -ltn | grep -q ':{TUNNEL_PORT} ' && exit 0; sleep 0.2; done; \
+                 tail -5 {TUNNEL_DIR}/wstunnel.log >&2; exit 1"
             ),
             "root",
         )
         .await?;
 
-    // All task-specific supervisor state is written into A, never the control VM.
+    // Only the supervisor needs the launch JWT and the credentials for both tunnels.
     let supervisor_id = &supervisor_box.sandbox_id;
     cfg.e2b
         .run_ok(
@@ -375,18 +400,6 @@ async fn provision_and_start(
         (
             "gateway-ca.crt",
             tokio::fs::read(&cfg.gateway_ca)
-                .await
-                .map_err(|e| e.to_string())?,
-        ),
-        (
-            "gateway-client.crt",
-            tokio::fs::read(&cfg.gateway_cert)
-                .await
-                .map_err(|e| e.to_string())?,
-        ),
-        (
-            "gateway-client.key",
-            tokio::fs::read(&cfg.gateway_key)
                 .await
                 .map_err(|e| e.to_string())?,
         ),
@@ -428,11 +441,15 @@ async fn provision_and_start(
         (env::LOG_LEVEL, "info".to_owned()),
         (env::TELEMETRY_ENABLED, "false".to_owned()),
         (env::TLS_CA, format!("{DIR}/gateway-ca.crt")),
-        (env::TLS_CERT, format!("{DIR}/gateway-client.crt")),
-        (env::TLS_KEY, format!("{DIR}/gateway-client.key")),
     ]);
     let config = serde_json::json!({
-        "worker": {"host": boxed.host9000, "token": boxed.traffic_access_token, "path": path_secret},
+        "worker": {
+            "host": boxed.host9000,
+            "token": boxed.traffic_access_token,
+            "path": path_secret,
+            "socket": boundary::CONTROL_SOCKET_PATH,
+            "listen": boundary::SUPERVISOR_LISTEN.to_string(),
+        },
         "gateway": gateway,
         "environment": environment,
     });
@@ -452,13 +469,30 @@ async fn provision_and_start(
             "root",
         )
         .await?;
-    cfg.e2b.run_ok(supervisor_id, "for i in $(seq 100); do test -f /run/openshell-task/ready && exit 0; test -f /run/openshell-task/failed && exit 1; sleep 0.2; done; exit 1", "root").await?;
+    cfg.e2b.run_ok(supervisor_id, "for i in $(seq 300); do test -f /run/openshell-task/ready && exit 0; test -f /run/openshell-task/failed && exit 1; sleep 0.2; done; exit 1", "root").await?;
     info!(sandbox = %sandbox.name, worker = %e2b_id, supervisor = %supervisor_id, "separate supervisor started");
     Ok(())
 }
 
-/// User environment for the agent, minus names `OpenShell` reserves for itself
-/// (same protected list as NVIDIA's Docker driver).
+/// Permit a reverse Unix tunnel only for this task's secret path and control socket.
+fn tunnel_rules(path_secret: &str) -> String {
+    let socket = boundary::CONTROL_SOCKET_PATH.replace('.', "\\.");
+    [
+        "restrictions:".to_owned(),
+        "  - name: openshell-control".to_owned(),
+        "    match:".to_owned(),
+        // Single quotes preserve regex backslashes in YAML.
+        format!("      - !PathPrefix '^{path_secret}$'"),
+        "    allow:".to_owned(),
+        "      - !ReverseTunnel".to_owned(),
+        "        protocol: [Unix]".to_owned(),
+        format!("        unix_path: '^{socket}$'"),
+        String::new(),
+    ]
+    .join("\n")
+}
+
+/// Filter reserved names before handing the environment to the workload.
 fn child_environment(sandbox: &DriverSandbox) -> HashMap<String, String> {
     let mut vars = sandbox
         .spec
@@ -495,6 +529,14 @@ pub async fn delete(
 /// as uid/gid 1500, without user namespaces.
 pub fn check_supported(cfg: &Config, sandbox: &DriverSandbox) -> Result<(), String> {
     check_identity(sandbox)?;
+    // Never fall back to the built-in runtime when the operator requested another backend.
+    if sandbox
+        .spec
+        .as_ref()
+        .is_some_and(|s| s.isolation_backend.is_some())
+    {
+        return Err("external isolation backends are not supported by the e2b driver".into());
+    }
     let Some(template) = sandbox.spec.as_ref().and_then(|s| s.template.as_ref()) else {
         return Ok(());
     };
@@ -582,7 +624,7 @@ mod tests {
         let helper = dir.join("helper.py");
         std::fs::write(
             &helper,
-            r#"
+            r"
 import json, pathlib, sys
 req = json.load(sys.stdin)
 root = pathlib.Path(__file__).parent
@@ -592,7 +634,7 @@ if req.get('sandboxId') == 'unreachable':
     print(json.dumps({'ok': False, 'error': 'injected API failure'}))
 else:
     print(json.dumps({'ok': True, 'killed': True}))
-"#,
+",
         )?;
         let cfg = super::Config {
             template: "worker".into(),
@@ -604,11 +646,18 @@ else:
             gateway_tunnel: dir.join("gateway.json"),
             gateway_endpoint: "https://localhost:17670".into(),
             gateway_ca: dir.join("ca"),
-            gateway_cert: dir.join("cert"),
-            gateway_key: dir.join("key"),
             owner: "test-owner".into(),
         };
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn tunnel_rules_allow_only_the_control_socket() {
+        let rules = super::tunnel_rules("abc123");
+        assert!(rules.contains("!PathPrefix '^abc123$'"));
+        assert!(rules.contains("protocol: [Unix]"));
+        assert!(rules.contains(r"unix_path: '^/\.openshell/channel/control/control\.sock$'"));
+        assert!(!rules.contains("!Tunnel"));
     }
 
     #[tokio::test]
