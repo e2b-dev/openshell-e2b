@@ -17,7 +17,6 @@
 //   2. wstunnel only accepts our random path and only forwards to the gateway port
 //   3. the tunnel client verifies E2B's TLS certificate (otherwise 1 and 2 could be intercepted)
 //   4. inside the tunnel, the CLI and gateway speak mutual TLS end to end
-//      (supervisors use the same tunnel server with server-verified TLS + their launch JWT)
 //
 // Keeps running (it holds the tunnel open). Ctrl-C to stop; the control box keeps running.
 // Note: on a team with a 1-hour sandbox cap the control box dies an hour after creation;
@@ -65,9 +64,7 @@ async function controlBox(): Promise<Sandbox> {
 }
 
 async function main() {
-  // Before changing anything locally or remotely: the status check at the
-  // end must talk through this run's own tunnel, not a leftover one, so
-  // refuse to start when the local tunnel port is already taken.
+  // A leftover tunnel could make the final status check pass against the wrong gateway.
   const portFree = await new Promise<boolean>((resolve) => {
     const probe = createServer()
     probe.once('error', () => { resolve(false) })
@@ -95,16 +92,7 @@ async function main() {
     )
     log('control box: PKI generated')
   }
-  // Gateway config, schema version 2. Rewritten on every connect so a control
-  // VM always runs the config this checkout expects.
-  //   [openshell.gateway.tls]   laptop CLI and supervisors reach the gateway over TLS.
-  //                             client_ca_path makes client certificates optional
-  //                             but verified: the CLI presents one, supervisors
-  //                             authenticate with their launch JWT instead.
-  //   [openshell.gateway.mtls_auth]    a valid CLI certificate = a gateway user.
-  //   [openshell.gateway.gateway_jwt]  mints launch credentials; without it
-  //                             CreateSandbox arrives with no launch_authentication.
-  //   [openshell.drivers.e2b]   our external compute driver's socket.
+  // The CLI presents a client certificate. Supervisors verify the gateway CA and use a launch JWT.
   await sbx.files.write(`${STATE}/gateway.toml`, [
     '[openshell]',
     'version = 2',
@@ -146,7 +134,6 @@ async function main() {
   // Long-running programs: each is its own E2B background command, tracked by
   // a PID file (matching by name is fragile: a script mentioning "wstunnel
   // server" matches `pkill -f "wstunnel server"` too).
-  // `ready` is a shell test that passes once the new process serves.
   const daemon = async (name: string, cmd: string, restart = false, ready?: string) => {
     const alive = await sbx.commands.run(
       `test -f ${STATE}/run/${name}.pid && kill -0 $(cat ${STATE}/run/${name}.pid) 2>/dev/null && echo yes || echo no`,
@@ -156,9 +143,7 @@ async function main() {
         if (ready) await probe(name, ready)
         return log(`${name}: already running`)
       }
-      // Wait until the old process is gone: the driver takes up to 15 s to
-      // clean up and removes its socket file on exit, which would otherwise
-      // delete the socket its replacement just created.
+      // The old driver unlinks its socket on exit and could delete its replacement’s socket.
       await sbx.commands.run(
         `pid=$(cat ${STATE}/run/${name}.pid); kill $pid 2>/dev/null; ` +
         'for i in $(seq 100); do kill -0 $pid 2>/dev/null || exit 0; sleep 0.2; done; exit 1',
@@ -179,10 +164,6 @@ async function main() {
     }
     log(`${name}: started`)
   }
-  // Up means: the readiness test passes, the process is alive, and it is
-  // still alive two seconds later (the driver binds its socket before its
-  // startup sweep, which can still fail). The end-to-end check is the
-  // authenticated CLI status call below.
   async function probe(name: string, ready: string) {
     const alive = `kill -0 $(cat ${STATE}/run/${name}.pid) 2>/dev/null`
     await sbx.commands.run(
@@ -254,7 +235,6 @@ async function main() {
     const line = String(d).trim()
     if (/error|failed|denied|refused|in use/i.test(line)) log('tunnel client:', line.slice(0, 300))
   })
-  // From here on, never leave the tunnel holding the port behind.
   const stop = () => { client.kill(); process.exit(0) }
   process.on('SIGINT', stop)
   process.on('SIGTERM', stop)
@@ -262,13 +242,9 @@ async function main() {
     log('tunnel client exited', code)
     process.exit(1)
   })
-  // End to end: an authenticated gateway call from the laptop CLI through
-  // the tunnel. Fails loudly instead of reporting a gateway that is not usable.
   let status = ''
   for (let i = 0; i < 30; i++) {
     try {
-      // This gateway, through this tunnel: explicit flags, and no inherited
-      // OPENSHELL_GATEWAY* variables pointing somewhere else.
       const { OPENSHELL_GATEWAY: _g, OPENSHELL_GATEWAY_ENDPOINT: _e, ...env } = process.env
       status = execFileSync('.bin/openshell', [
         '--gateway', GATEWAY_NAME, '--gateway-endpoint', `https://127.0.0.1:${LOCAL_PORT}`, 'status',

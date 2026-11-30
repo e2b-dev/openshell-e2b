@@ -1,26 +1,4 @@
 #!/usr/bin/env node
-// e2b-helper.ts: the driver's hands for E2B, using E2B's official JS SDK.
-// Node 24 runs this file directly (type stripping); no build step.
-//
-// The Rust driver runs:   node e2b-helper.ts <op>   and writes one JSON request to stdin.
-// This script answers with one JSON object on stdout ({"ok":true,...} or {"ok":false,"error":...}).
-//
-//   Rust driver (OpenShell logic)  ──JSON──►  e2b-helper.ts  ──SDK──►  E2B API / envd
-//
-// Why a helper: E2B has no Rust SDK. The OpenShell boundary logic (descriptors,
-// fence evidence, TLS) is in Rust with NVIDIA's crates. This helper is still
-// privileged: it holds the E2B API key and creates, writes to and kills VMs,
-// so it is part of the trusted control plane.
-//
-// Ops:
-//   create  {template, metadata, timeoutMs, allowInternetAccess} → {sandboxId, trafficAccessToken, host9000, allowInternetAccess}
-//   write   {sandboxId, path, base64, user, mode?}               → {}
-//   run     {sandboxId, cmd, user, background?, timeoutMs?}      → {exitCode, stdout, stderr} | {pid}
-//   kill    {sandboxId}                                          → {killed}
-//   list    {metadata}                                           → {sandboxes:[{sandboxId, metadata, state}]}
-//
-// Every sandbox is created private (allowPublicTraffic: false): its URLs
-// require the traffic access token, which the driver gives only to the paired supervisor.
 import { Sandbox, CommandExitError } from 'e2b'
 
 const TUNNEL_PORT = 9000
@@ -35,8 +13,7 @@ async function readStdin(): Promise<Request> {
 
 const ops: Record<string, (req: any) => Promise<object>> = {
   async create({ template, metadata = {}, timeoutMs = 60 * 60_000, allowInternetAccess = false }) {
-    // One options object: the egress setting the driver records as evidence
-    // is the one E2B received.
+    // Fence evidence must use the egress setting passed to E2B.
     const options = {
       metadata,
       timeoutMs,
@@ -66,8 +43,7 @@ const ops: Record<string, (req: any) => Promise<object>> = {
     const sbx = await Sandbox.connect(sandboxId)
     if (background) {
       const handle = await sbx.commands.run(cmd, { user, background: true, timeoutMs: 0 })
-      // Stop streaming its output but leave it running. Without this the SDK
-      // keeps a live connection and this helper process never exits.
+      // An open output stream keeps the helper alive after the background command starts.
       await handle.disconnect()
       return { pid: handle.pid }
     }
@@ -110,5 +86,4 @@ try {
   process.stdout.write(JSON.stringify({ ok: false, error: String((e as Error)?.message ?? e) }))
   process.exitCode = 1
 }
-// Exit even if an SDK connection is still open: one request, one answer.
 process.stdout.end(() => { process.exit() })

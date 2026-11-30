@@ -10,9 +10,7 @@
 //!   openshell-gateway  ──(gRPC over a Unix socket)──►  openshell-driver-e2b  ──►  E2B API
 //!        NVIDIA                                              ours
 //!
-//! The gateway selects it in `gateway.toml` (schema version 2):
-//!   `[openshell.gateway]`      `compute_driver = "e2b"`
-//!   `[openshell.drivers.e2b]`  `socket_path = "<path to our socket>"`
+//! The gateway selects the driver in `gateway.toml`
 //! and connects to the socket this program creates.
 //!
 //! WHY A UNIX SOCKET
@@ -68,8 +66,6 @@ struct Args {
     #[arg(long)]
     gateway_tunnel: PathBuf,
 
-    /// How supervisors reach the gateway, and the CA that signed its
-    /// certificate. Supervisors authenticate with their launch JWT.
     #[arg(
         long,
         env = "OPENSHELL_E2B_GATEWAY",
@@ -131,10 +127,7 @@ async fn main() -> Result<()> {
     {
         config.e2b.kill(&id).await.map_err(|e| miette::miette!(e))?;
     }
-    // Create the private socket file only now, after the startup sweep, so
-    // its existence means this driver is ready to serve. `SocketCleanup`
-    // deletes it again when the program exits, so a restart doesn't fail on
-    // "address in use".
+    // Clients treat the socket as ready, so bind it only after the startup sweep.
     let listener = bind_private(&args.bind_socket).map_err(|e| miette::miette!(e))?;
     let cleanup = SocketCleanup::new(args.bind_socket.clone());
     let driver = service::E2bDriver::new(config);

@@ -1,13 +1,4 @@
-//! One task = a supervisor microVM (A) plus a worker microVM (B).
-//!
-//! The shared gateway and this driver own both lifecycles; no task process runs
-//! in the control VM. E2B denies B all egress outside the guest. `OpenShell`
-//! keeps its runtime fence and session-authenticated channel inside that.
-//!
-//!   A: supervisor ── listens 127.0.0.1:17000 ◄── wstunnel client ══ wss ══╗
-//!      wstunnel client ══ wss ══► control VM :9000 → gateway             ║
-//!   B: wstunnel server :9000 (reverse, one Unix socket only) ◄════════════╝
-//!      └─ control.sock ◄── openshell-sandbox dials (runtime-initiated)
+//! The supervisor opens the reverse tunnel so the worker can dial its control socket without egress.
 
 use crate::boundary::{self, E2bBoundarySpec};
 use crate::e2b::E2b;
@@ -25,14 +16,9 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 const WORKLOAD_UID: u32 = 1500;
-/// The worker's tunnel server runs as its own user (workload template).
 const TUNNEL_UID: u32 = 1501;
-/// Port inside the worker VM that E2B's proxy exposes (tunnel server).
 const TUNNEL_PORT: u16 = 9000;
-/// Task state in the supervisor VM.
 const DIR: &str = "/run/openshell-task";
-/// Tunnel server state in the worker VM: rules and log. Root-owned; the
-/// tunnel user can only read the rules, the workload user cannot see either.
 const TUNNEL_DIR: &str = "/run/openshell-tunnel";
 
 /// Everything the driver needs to know about its surroundings.
@@ -43,9 +29,7 @@ pub struct Config {
     pub supervisor_template: String,
     pub gateway_tunnel: PathBuf,
     pub gateway_endpoint: String,
-    /// CA that signed the gateway's server certificate. Supervisors verify the
-    /// gateway with it and authenticate with their own launch JWT; they hold
-    /// no client certificate.
+    /// Supervisors verify the gateway with this CA and authenticate with a launch JWT.
     pub gateway_ca: PathBuf,
     pub owner: String,
 }
@@ -338,14 +322,7 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 7. The worker side of the control channel. The supervisor VM opens a
-    //    reverse tunnel to this server; the server then listens on
-    //    control.sock, which the runtime dials. Only that one reverse Unix
-    //    socket, only behind the random path.
-    //    The server runs as its own uid 1501, so the workload uid can neither
-    //    change its rules (wstunnel reloads them) nor signal it. The socket
-    //    directory is 1501:1500 mode 2710 (workload template): with umask
-    //    0007 the socket is group 1500, which lets the runtime connect.
+    // UID 1501 prevents the workload from editing the live tunnel rules or signaling the server.
     let path_secret = random_hex(16);
     let rules = tunnel_rules(&path_secret);
     cfg.e2b
@@ -382,7 +359,6 @@ async fn provision_and_start(
             "root",
         )
         .await?;
-    // It runs in the background: confirm it is up (a bad rules file exits it).
     cfg.e2b
         .run_ok(
             e2b_id,
@@ -488,16 +464,13 @@ async fn provision_and_start(
     Ok(())
 }
 
-/// wstunnel server rules for the worker VM: deny everything except one
-/// reverse tunnel that listens on the runtime's control socket, and only for
-/// clients that know this task's random path.
 fn tunnel_rules(path_secret: &str) -> String {
     let socket = boundary::CONTROL_SOCKET_PATH.replace('.', "\\.");
     [
         "restrictions:".to_owned(),
         "  - name: openshell-control".to_owned(),
         "    match:".to_owned(),
-        // Single-quoted YAML: backslashes in the regex stay literal.
+        // Single quotes preserve regex backslashes in YAML.
         format!("      - !PathPrefix '^{path_secret}$'"),
         "    allow:".to_owned(),
         "      - !ReverseTunnel".to_owned(),
@@ -546,8 +519,7 @@ pub async fn delete(
 /// as uid/gid 1500, without user namespaces.
 pub fn check_supported(cfg: &Config, sandbox: &DriverSandbox) -> Result<(), String> {
     check_identity(sandbox)?;
-    // We do not advertise `openshell.compute.isolation-backend`; never fall
-    // back to the built-in runtime when an operator selected another one.
+    // Never fall back to the built-in runtime when the operator requested another backend.
     if sandbox
         .spec
         .as_ref()

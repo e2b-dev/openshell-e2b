@@ -1,14 +1,5 @@
-// Build every Linux binary the demo needs into dist/<tag>/, in an E2B builder VM:
 //
-//   openshell-sandbox      NVIDIA runtime                  (worker VM)
-//   openshell-supervisor   NVIDIA supervisor               (supervisor VM)
-//   openshell-driver-e2b   our driver, from ./driver       (control VM)
 //
-// The two NVIDIA binaries are either compiled from the release tag with
-// patches/landlock-abi2.patch (OPENSHELL_LANDLOCK_ABI2, on by default) or
-// downloaded unchanged from NVIDIA's release (OPENSHELL_LANDLOCK_ABI2=0).
-//
-// Usage: npm run build:binaries [-- --keep-builder] [-- --reuse --driver-only]
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -16,14 +7,12 @@ import { Sandbox } from 'e2b'
 import { DIST, LANDLOCK_ABI2, OPENSHELL_TAG, TEMPLATES, verifiedRelease } from './openshell.ts'
 
 const NVIDIA_BINS = ['openshell-sandbox', 'openshell-supervisor'] as const
-// Release asset names for the stock path.
 const RELEASE_ASSET: Record<(typeof NVIDIA_BINS)[number], string> = {
   'openshell-sandbox': 'openshell-sandbox-x86_64-unknown-linux-musl.tar.gz',
   'openshell-supervisor': 'openshell-supervisor-x86_64-unknown-linux-gnu.tar.gz',
 }
 const ID_FILE = '.builder-separated-id'
-// Records what the builder's NVIDIA tree was made from, so --reuse cannot
-// package binaries from another tag, variant or patch.
+// A reused builder must match the requested tag and patch before its binaries can be packaged.
 const STAMP = '/tmp/os/.openshell-e2b-inputs.json'
 const log = (...a: unknown[]) => { console.log(new Date().toISOString().slice(11, 19), ...a) }
 const stream = { onStdout: (d: string) => { process.stdout.write(d) }, onStderr: (d: string) => { process.stderr.write(d) } }
@@ -47,7 +36,6 @@ async function main() {
   let succeeded = false
   log('builder', sbx.sandboxId, `OpenShell ${OPENSHELL_TAG}`, LANDLOCK_ABI2 ? '(Landlock ABI v2 demo patch)' : '(stock NVIDIA binaries)')
   try {
-    // NVIDIA binaries: stock download, or patched source build.
     const patch = await readFile('patches/landlock-abi2.patch', 'utf8')
     const inputs = JSON.stringify({
       openshell: OPENSHELL_TAG,
@@ -81,17 +69,14 @@ async function main() {
       }
     }
 
-    // Our driver, from the working tree (including uncommitted edits). Explicit
-    // paths keep credentials, recordings and build outputs out of the builder.
+    // Upload explicit paths to keep local credentials out of the builder.
     const tar = execFileSync('tar', ['-cf', '-', 'driver/Cargo.toml', 'driver/Cargo.lock', 'driver/src'])
-    // A fresh name per run: a reused builder may hold an older upload.
     const upload = `/tmp/driver-${Date.now()}.tar`
     await sbx.files.write(upload, tar.buffer.slice(tar.byteOffset, tar.byteOffset + tar.byteLength) as ArrayBuffer)
     await sbx.commands.run(`rm -rf /tmp/src/driver/src && mkdir -p /tmp/src && tar -xf ${upload} -C /tmp/src`, { timeoutMs: 60_000 })
 
     const t0 = Date.now()
-    // Both builds in parallel; the builder has 8 cores. Wait by PID: job specs
-    // like %1 need job control, which non-interactive shells lack.
+    // Noninteractive shells lack job control, so wait by PID.
     await sbx.commands.run(
       `(${nvidiaBuild}) > /tmp/os.log 2>&1 & p1=$!; ` +
       '(cd /tmp/src/driver && cargo test --release && cargo build --release) > /tmp/driver.log 2>&1 & p2=$!; ' +
@@ -112,7 +97,6 @@ async function main() {
       log(`${DIST}/${name}`, `${(bytes.length / 1e6).toFixed(1)} MB`)
     }
     if (!driverOnly) {
-      // Provenance from the verified inputs above.
       await writeFile(`${DIST}/BUILD.json`, JSON.stringify(JSON.parse(inputs), null, 2) + '\n')
     }
     succeeded = true

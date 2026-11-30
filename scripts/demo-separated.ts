@@ -88,8 +88,7 @@ async function main() {
     pass('Gateway Ready with a distinct supervisor/worker pair')
     const supervisor = await Sandbox.connect(a.sandboxId)
     const worker = await Sandbox.connect(b.sandboxId)
-    // The gateway can report Ready (supervisor connected) a moment before the
-    // launcher writes its ready marker, so wait for it briefly.
+    // The gateway can report Ready before the launcher writes its marker.
     let supervisorUp = false
     for (let i = 0; i < 40 && !supervisorUp; i++) {
       const state = await run(supervisor, 'cd /run/openshell-task; if [ -f failed ]; then cat failed; exit 2; fi; test -f ready && kill -0 $(cat supervisor.pid)')
@@ -103,11 +102,8 @@ async function main() {
       assert.equal((await run(sbx, 'test -z "$E2B_API_KEY" && test ! -f /home/user/openshell/driver.env')).exitCode, 0)
     }
     pass('Supervisor and session credentials live in A; E2B management key stays in control')
-    // Supervisors authenticate with their own launch JWT; no shared client certificate.
     assert.equal((await run(supervisor, 'test -s /run/openshell-task/auth.json && ! ls /run/openshell-task | grep -q client')).exitCode, 0)
     pass('Supervisor holds its own launch JWT and no gateway client certificate')
-    // The worker's tunnel server runs as its own uid; the workload uid can't
-    // read or change its rules, but its group reaches the control socket.
     const tunnelLayout = await run(worker, [
       '[ "$(ps -o user= -C wstunnel | sort -u)" = "tunnel" ]',
       '! setpriv --reuid=1500 --regid=1500 --clear-groups cat /run/openshell-tunnel/rules.yaml >/dev/null 2>&1',
