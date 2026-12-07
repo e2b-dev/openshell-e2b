@@ -1,7 +1,16 @@
-//! One task = a supervisor microVM plus a worker microVM.
-//! The shared gateway/driver owns both lifecycles; no task processes run here.
-//! E2B denies worker egress outside the guest. `OpenShell` keeps its runtime
-//! fence and session-authenticated channel inside that boundary.
+//! Create and tear down one supervisor VM and one worker VM per task.
+//! The supervisor opens a reverse tunnel to the worker. The runtime reaches
+//! the supervisor through a local socket even with internet access disabled.
+//!
+//! ```text
+//! control VM: gateway + this driver
+//!      ▲ wss :9000
+//! A (supervisor): openshell-supervisor listens on 127.0.0.1:17000
+//!      │ wss :9000, reverse tunnel opened by A
+//!      ▼
+//! B (worker): wstunnel server (uid 1501) ── control.sock
+//!      openshell-sandbox (uid 1500) dials control.sock; B has no egress
+//! ```
 
 use crate::boundary::{self, E2bBoundarySpec};
 use crate::e2b::E2b;
@@ -14,47 +23,52 @@ use openshell_sandbox_backend::boundary_protocol::{
 };
 use rand::RngCore;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use tokio::sync::watch;
 
 use tracing::{info, warn};
 
+// These UIDs must match the accounts in the worker template.
 const WORKLOAD_UID: u32 = 1500;
-/// Port inside the agent box that E2B's proxy exposes (tunnel server).
+const TUNNEL_UID: u32 = 1501;
+// E2B routes the worker's private tunnel hostname to this guest port.
 const TUNNEL_PORT: u16 = 9000;
-/// socat inside the agent box: TCP 127.0.0.1:7000 → control.sock.
-const SOCAT_PORT: u16 = 7000;
 const DIR: &str = "/run/openshell-task";
+const TUNNEL_DIR: &str = "/run/openshell-tunnel";
 
-/// Everything the driver needs to know about its surroundings.
+/// Control-plane settings shared across task launches.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Worker template used to resolve the workload identity.
     pub template: String,
     pub e2b: E2b,
     pub supervisor_template: String,
+    /// File containing the private gateway tunnel address and credentials.
     pub gateway_tunnel: PathBuf,
     pub gateway_endpoint: String,
-    /// Client cert the supervisor uses to reach the gateway with mutual TLS.
+    /// Supervisors verify the gateway with this CA and authenticate with a launch JWT.
     pub gateway_ca: PathBuf,
-    pub gateway_cert: PathBuf,
-    pub gateway_key: PathBuf,
+    /// Metadata value that scopes VM discovery and cleanup to this driver.
     pub owner: String,
 }
 
 /// Both microVMs belong to exactly one `OpenShell` sandbox.
 pub struct Running {
     pub sandbox: DriverSandbox,
+    /// Worker VM ID reported to the gateway as the runtime identity.
     pub e2b_id: String,
     pub supervisor_id: String,
-    /// A delete is in progress; the record stays visible until E2B confirms.
+    /// Keep the record visible until both VM deletions succeed.
     pub deleting: bool,
 }
 
-/// Why a create failed, and the E2B box it could not roll back (if any), so
-/// the caller can keep retrying that kill instead of losing track of it.
+/// A provisioning failure and any VMs that still need cleanup.
 pub struct CreateError {
     pub message: String,
     pub leaked_boxes: Vec<String>,
+    pub removed: usize,
+    /// A VM may still appear under this sandbox tag.
+    pub sweep_pending: bool,
 }
 
 impl From<String> for CreateError {
@@ -62,12 +76,67 @@ impl From<String> for CreateError {
         Self {
             message,
             leaked_boxes: Vec::new(),
+            removed: 0,
+            sweep_pending: false,
         }
     }
 }
 
-/// Flip Ready to False with a reason. Returns true if anything changed, so the
-/// caller only announces real transitions (not the same problem every 5 s).
+/// Keep returned VM IDs available for rollback if provisioning panics.
+#[derive(Clone, Default)]
+pub struct Allocations(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Allocations {
+    pub(crate) fn record(&self, id: &str) {
+        if let Ok(mut ids) = self.0.lock() {
+            ids.push(id.to_owned());
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        match self.0.lock() {
+            Ok(ids) => ids.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+/// Marks cleanup by sandbox tag when the VM ID is unknown.
+const SWEEP_PREFIX: &str = "sweep:";
+
+/// Allow time for E2B to finish an allocation after its create call fails.
+pub const SWEEP_GRACE: std::time::Duration = std::time::Duration::from_mins(3);
+
+pub fn sweep_key(sandbox_id: &str) -> String {
+    format!("{SWEEP_PREFIX}{sandbox_id}")
+}
+
+/// Match both tags so cleanup stays within this driver and sandbox.
+pub async fn sweep(cfg: &Config, sandbox_id: &str) -> Result<usize, String> {
+    let ids = cfg
+        .e2b
+        .list_ids_matching(serde_json::json!({
+            "openshell.ai/driver-owner": cfg.owner,
+            "openshell.ai/sandbox-id": sandbox_id,
+        }))
+        .await?;
+    let mut removed = 0;
+    for id in ids {
+        if cfg.e2b.kill_reporting(&id).await? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+pub async fn retry_cleanup(cfg: &Config, key: &str) -> Result<(), String> {
+    match key.strip_prefix(SWEEP_PREFIX) {
+        Some(sandbox_id) => sweep(cfg, sandbox_id).await.map(|_| ()),
+        None => cfg.e2b.kill(key).await,
+    }
+}
+
+/// Mark the sandbox unready. Repeated reports with the same reason return false.
 pub fn mark_not_ready(running: &mut Running, reason: &str, message: &str) -> bool {
     let already = running
         .sandbox
@@ -146,14 +215,18 @@ pub fn private_dir(path: &Path) -> Result<(), String> {
     }
 }
 
-pub async fn create(cfg: &Config, sandbox: &DriverSandbox) -> Result<Running, CreateError> {
+pub async fn create(
+    cfg: &Config,
+    sandbox: &DriverSandbox,
+    cancel: watch::Receiver<bool>,
+    allocations: &Allocations,
+) -> Result<Running, CreateError> {
     let spec = sandbox
         .spec
         .as_ref()
         .ok_or_else(|| String::from("sandbox spec is required"))?;
 
-    // 1. The gateway's launch authentication: JWTs for the supervisor, and the
-    //    session id + gateway public keys for the sandbox.
+    // Validate launch credentials before allocating either VM.
     let auth: SandboxLaunchAuthentication = serde_json::from_slice(&spec.launch_authentication)
         .map_err(|e| format!("decode launch authentication: {e}"))?;
     auth.validate()
@@ -170,33 +243,30 @@ pub async fn create(cfg: &Config, sandbox: &DriverSandbox) -> Result<Running, Cr
             "openshell.ai/role": role,
         })
     };
-    // Create B first, then A. Every failure rolls back everything allocated.
-    let worker = cfg
-        .e2b
-        .create(&cfg.template, metadata("worker"), false)
-        .await?;
-    let supervisor = match cfg
-        .e2b
-        .create(&cfg.supervisor_template, metadata("supervisor"), true)
-        .await
-    {
-        Ok(created) => created,
-        Err(message) => return Err(rollback(cfg, message, &[&worker.sandbox_id]).await),
-    };
-    info!(sandbox = %sandbox.name, worker = %worker.sandbox_id, supervisor = %supervisor.sandbox_id, "E2B task pair created");
-    if let Err(message) = provision_and_start(
+    let (worker, supervisor) = allocate_pair(
         cfg,
-        sandbox,
-        &auth,
-        session_id,
-        &generation,
-        &worker,
-        &supervisor,
+        &sandbox.id,
+        [metadata("worker"), metadata("supervisor")],
+        cancel.clone(),
+        allocations,
     )
-    .await
-    {
-        return Err(rollback(cfg, message, &[&supervisor.sandbox_id, &worker.sandbox_id]).await);
-    }
+    .await?;
+    info!(sandbox = %sandbox.name, worker = %worker.sandbox_id, supervisor = %supervisor.sandbox_id, "E2B task pair created");
+    run_or_roll_back(
+        cfg,
+        &[&supervisor.sandbox_id, &worker.sandbox_id],
+        cancel,
+        provision_and_start(
+            cfg,
+            sandbox,
+            &auth,
+            session_id,
+            &generation,
+            &worker,
+            &supervisor,
+        ),
+    )
+    .await?;
     Ok(Running {
         sandbox: DriverSandbox {
             status: Some(status(
@@ -213,17 +283,106 @@ pub async fn create(cfg: &Config, sandbox: &DriverSandbox) -> Result<Running, Cr
     })
 }
 
-async fn rollback(cfg: &Config, message: String, ids: &[&str]) -> CreateError {
+const CANCELLED: &str = "create cancelled (sandbox deleted or driver stopping)";
+
+/// Await each create reply before honoring cancellation so rollback has the VM ID.
+async fn allocate_pair(
+    cfg: &Config,
+    sandbox_id: &str,
+    [worker_metadata, supervisor_metadata]: [serde_json::Value; 2],
+    cancel: watch::Receiver<bool>,
+    allocations: &Allocations,
+) -> Result<(crate::e2b::Created, crate::e2b::Created), CreateError> {
+    if *cancel.borrow() {
+        return Err(CANCELLED.to_owned().into());
+    }
+    let worker = match cfg.e2b.create(&cfg.template, worker_metadata, false).await {
+        Ok(created) => created,
+        Err(message) => return Err(after_failed_create(cfg, sandbox_id, message, &[]).await),
+    };
+    allocations.record(&worker.sandbox_id);
+    if *cancel.borrow() {
+        return Err(rollback(cfg, CANCELLED.into(), &[&worker.sandbox_id]).await);
+    }
+    let supervisor = match cfg
+        .e2b
+        .create(&cfg.supervisor_template, supervisor_metadata, true)
+        .await
+    {
+        Ok(created) => created,
+        Err(message) => {
+            return Err(after_failed_create(cfg, sandbox_id, message, &[&worker.sandbox_id]).await);
+        }
+    };
+    allocations.record(&supervisor.sandbox_id);
+    if *cancel.borrow() {
+        let ids = [supervisor.sandbox_id.as_str(), worker.sandbox_id.as_str()];
+        return Err(rollback(cfg, CANCELLED.into(), &ids).await);
+    }
+    Ok((worker, supervisor))
+}
+
+/// A failed reply can hide an allocation. Sweep now and retry for late arrivals.
+async fn after_failed_create(
+    cfg: &Config,
+    sandbox_id: &str,
+    message: String,
+    known: &[&str],
+) -> CreateError {
+    let mut error = rollback(cfg, message, known).await;
+    match sweep(cfg, sandbox_id).await {
+        Ok(removed) => error.removed += removed,
+        Err(sweep_error) => {
+            warn!(sandbox_id, %sweep_error, "sweep after a failed create failed; health monitor will retry");
+        }
+    }
+    error.sweep_pending = true;
+    error
+}
+
+/// Provisioning can be interrupted once all its VM IDs are known.
+async fn run_or_roll_back(
+    cfg: &Config,
+    ids: &[&str],
+    mut cancel: watch::Receiver<bool>,
+    work: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), CreateError> {
+    let cancelled = async {
+        // Closing the channel without a cancel request lets provisioning finish.
+        if cancel.wait_for(|c| *c).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let outcome = tokio::select! {
+        result = work => result,
+        () = cancelled => Err(CANCELLED.into()),
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(message) => Err(rollback(cfg, message, ids).await),
+    }
+}
+
+/// Start all kills together so a stalled VM cannot delay the other requests.
+pub async fn rollback(cfg: &Config, message: String, ids: &[&str]) -> CreateError {
+    let results = futures::future::join_all(ids.iter().map(|id| cfg.e2b.kill_reporting(id))).await;
     let mut leaked_boxes = Vec::new();
-    for id in ids {
-        if let Err(error) = cfg.e2b.kill(id).await {
-            warn!(e2b = %id, %error, "rollback failed; health monitor will retry");
-            leaked_boxes.push((*id).to_owned());
+    let mut removed = 0;
+    for (id, result) in ids.iter().zip(results) {
+        match result {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => {
+                warn!(e2b = %id, %error, "rollback failed; health monitor will retry");
+                leaked_boxes.push((*id).to_owned());
+            }
         }
     }
     CreateError {
         message,
         leaked_boxes,
+        removed,
+        sweep_pending: false,
     }
 }
 
@@ -238,8 +397,7 @@ async fn provision_and_start(
 ) -> Result<(), String> {
     let e2b_id = boxed.sandbox_id.as_str();
 
-    // 3. Build the fence now (idempotent; launch-sandbox.sh checks it again)
-    //    and read back what's inside it. That observation is our evidence.
+    // Read the live interface list for the evidence. The launcher checks it again before exec.
     let fence = cfg
         .e2b
         .run_ok(e2b_id, "ip netns add os 2>/dev/null; ip -n os link set lo up && ip -n os -o link show | awk -F': ' '{print $2}'", "root")
@@ -255,7 +413,6 @@ async fn provision_and_start(
         ));
     }
 
-    // 4. This session's TLS identity + both papers, via NVIDIA's functions.
     let tls = generate_sandbox_tls_material(session_id).map_err(|e| e.to_string())?;
     let verification_keys = auth
         .verification_keys
@@ -268,7 +425,6 @@ async fn provision_and_start(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let supervisor_connect = SocketAddr::from(([127, 0, 0, 1], 17000));
     let identity = ResolvedWorkloadIdentity::new(
         WORKLOAD_UID,
         WORKLOAD_UID,
@@ -288,7 +444,7 @@ async fn provision_and_start(
         e2b_sandbox_id: e2b_id.to_string(),
         template: cfg.template.clone(),
         fenced_interfaces,
-        supervisor_connect,
+        host_egress_denied: !boxed.allow_internet_access,
         supervisor_tls: SandboxTlsClientConfig {
             server_name: tls.server_name.clone(),
             trust_anchor_pem: tls.trust_anchor_pem.clone(),
@@ -299,7 +455,6 @@ async fn provision_and_start(
     .provision()
     .map_err(|e| e.to_string())?;
 
-    // 5. Write the agent side's papers, readable only by uid 1500.
     let bootstrap = papers.boundary_config.encode().map_err(|e| e.to_string())?;
     for (path, bytes) in [
         (boundary::BOOTSTRAP_PATH, bootstrap.as_slice()),
@@ -321,7 +476,6 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 6. Start OpenShell's runtime inside the fence (see launch-sandbox.sh).
     cfg.e2b
         .run_background(
             e2b_id,
@@ -330,17 +484,29 @@ async fn provision_and_start(
         )
         .await?;
 
-    // 7. Tunnel 2, server side. socat turns the Unix socket into a local TCP
-    //    port; wstunnel exposes only that port, only on a random path.
+    // Root owns the live rules. A separate tunnel UID keeps the workload from signaling the server.
     let path_secret = random_hex(16);
+    let rules = tunnel_rules(&path_secret);
     cfg.e2b
-        .run_background(
+        .run_ok(
             e2b_id,
-            &format!(
-                "for i in $(seq 50); do [ -S {sock} ] && break; sleep 0.2; done; [ -S {sock} ] || exit 1; \
-                 exec socat TCP-LISTEN:{SOCAT_PORT},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:{sock} > /tmp/socat.log 2>&1",
-                sock = boundary::CONTROL_SOCKET_PATH
-            ),
+            &format!("install -d -m 0750 -o root -g {TUNNEL_UID} {TUNNEL_DIR}"),
+            "root",
+        )
+        .await?;
+    cfg.e2b
+        .write(
+            e2b_id,
+            &format!("{TUNNEL_DIR}/rules.yaml"),
+            rules.as_bytes(),
+            "root",
+            Some(0o640),
+        )
+        .await?;
+    cfg.e2b
+        .run_ok(
+            e2b_id,
+            &format!("chown root:{TUNNEL_UID} {TUNNEL_DIR}/rules.yaml"),
             "root",
         )
         .await?;
@@ -348,14 +514,25 @@ async fn provision_and_start(
         .run_background(
             e2b_id,
             &format!(
-                "exec /opt/openshell/wstunnel server ws://0.0.0.0:{TUNNEL_PORT} --restrict-to 127.0.0.1:{SOCAT_PORT} \
-                 --restrict-http-upgrade-path-prefix {path_secret} > /tmp/wstunnel.log 2>&1"
+                "exec setpriv --reuid={TUNNEL_UID} --regid={TUNNEL_UID} --clear-groups --no-new-privs \
+                 sh -c 'umask 0007; exec /opt/openshell/wstunnel server ws://0.0.0.0:{TUNNEL_PORT} \
+                 --restrict-config {TUNNEL_DIR}/rules.yaml' > {TUNNEL_DIR}/wstunnel.log 2>&1"
+            ),
+            "root",
+        )
+        .await?;
+    cfg.e2b
+        .run_ok(
+            e2b_id,
+            &format!(
+                "for i in $(seq 50); do ss -ltn | grep -q ':{TUNNEL_PORT} ' && exit 0; sleep 0.2; done; \
+                 tail -5 {TUNNEL_DIR}/wstunnel.log >&2; exit 1"
             ),
             "root",
         )
         .await?;
 
-    // All task-specific supervisor state is written into A, never the control VM.
+    // Only the supervisor needs the launch JWT and the credentials for both tunnels.
     let supervisor_id = &supervisor_box.sandbox_id;
     cfg.e2b
         .run_ok(
@@ -375,18 +552,6 @@ async fn provision_and_start(
         (
             "gateway-ca.crt",
             tokio::fs::read(&cfg.gateway_ca)
-                .await
-                .map_err(|e| e.to_string())?,
-        ),
-        (
-            "gateway-client.crt",
-            tokio::fs::read(&cfg.gateway_cert)
-                .await
-                .map_err(|e| e.to_string())?,
-        ),
-        (
-            "gateway-client.key",
-            tokio::fs::read(&cfg.gateway_key)
                 .await
                 .map_err(|e| e.to_string())?,
         ),
@@ -428,11 +593,15 @@ async fn provision_and_start(
         (env::LOG_LEVEL, "info".to_owned()),
         (env::TELEMETRY_ENABLED, "false".to_owned()),
         (env::TLS_CA, format!("{DIR}/gateway-ca.crt")),
-        (env::TLS_CERT, format!("{DIR}/gateway-client.crt")),
-        (env::TLS_KEY, format!("{DIR}/gateway-client.key")),
     ]);
     let config = serde_json::json!({
-        "worker": {"host": boxed.host9000, "token": boxed.traffic_access_token, "path": path_secret},
+        "worker": {
+            "host": boxed.host9000,
+            "token": boxed.traffic_access_token,
+            "path": path_secret,
+            "socket": boundary::CONTROL_SOCKET_PATH,
+            "listen": boundary::SUPERVISOR_LISTEN.to_string(),
+        },
         "gateway": gateway,
         "environment": environment,
     });
@@ -452,13 +621,30 @@ async fn provision_and_start(
             "root",
         )
         .await?;
-    cfg.e2b.run_ok(supervisor_id, "for i in $(seq 100); do test -f /run/openshell-task/ready && exit 0; test -f /run/openshell-task/failed && exit 1; sleep 0.2; done; exit 1", "root").await?;
+    cfg.e2b.run_ok(supervisor_id, "for i in $(seq 300); do test -f /run/openshell-task/ready && exit 0; test -f /run/openshell-task/failed && exit 1; sleep 0.2; done; exit 1", "root").await?;
     info!(sandbox = %sandbox.name, worker = %e2b_id, supervisor = %supervisor_id, "separate supervisor started");
     Ok(())
 }
 
-/// User environment for the agent, minus names `OpenShell` reserves for itself
-/// (same protected list as NVIDIA's Docker driver).
+/// Permit a reverse Unix tunnel only for this task's secret path and control socket.
+fn tunnel_rules(path_secret: &str) -> String {
+    let socket = boundary::CONTROL_SOCKET_PATH.replace('.', "\\.");
+    [
+        "restrictions:".to_owned(),
+        "  - name: openshell-control".to_owned(),
+        "    match:".to_owned(),
+        // Single quotes preserve regex backslashes in YAML.
+        format!("      - !PathPrefix '^{path_secret}$'"),
+        "    allow:".to_owned(),
+        "      - !ReverseTunnel".to_owned(),
+        "        protocol: [Unix]".to_owned(),
+        format!("        unix_path: '^{socket}$'"),
+        String::new(),
+    ]
+    .join("\n")
+}
+
+/// Filter reserved names before handing the environment to the workload.
 fn child_environment(sandbox: &DriverSandbox) -> HashMap<String, String> {
     let mut vars = sandbox
         .spec
@@ -474,20 +660,32 @@ fn child_environment(sandbox: &DriverSandbox) -> HashMap<String, String> {
 }
 
 /// Attempt both deletes even if one fails. Retain the record for safe retry.
+/// Counts only VMs removed by this call.
 pub async fn delete(
     cfg: &Config,
     sandbox_id: &str,
     worker: &str,
     supervisor: &str,
-) -> Result<(), String> {
-    let results: [Result<(), String>; 2] =
-        tokio::join!(cfg.e2b.kill(supervisor), cfg.e2b.kill(worker)).into();
-    let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+) -> Result<usize, String> {
+    let results: [Result<bool, String>; 2] = tokio::join!(
+        cfg.e2b.kill_reporting(supervisor),
+        cfg.e2b.kill_reporting(worker)
+    )
+    .into();
+    let mut removed = 0;
+    let mut failures = Vec::new();
+    for result in results {
+        match result {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => failures.push(error),
+        }
+    }
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
     info!(sandbox_id, worker, supervisor, "task pair deleted");
-    Ok(())
+    Ok(removed)
 }
 
 /// Requests this driver cannot honour. Rejected up front rather than silently
@@ -495,6 +693,14 @@ pub async fn delete(
 /// as uid/gid 1500, without user namespaces.
 pub fn check_supported(cfg: &Config, sandbox: &DriverSandbox) -> Result<(), String> {
     check_identity(sandbox)?;
+    // Never fall back to the built-in runtime when the operator requested another backend.
+    if sandbox
+        .spec
+        .as_ref()
+        .is_some_and(|s| s.isolation_backend.is_some())
+    {
+        return Err("external isolation backends are not supported by the e2b driver".into());
+    }
     let Some(template) = sandbox.spec.as_ref().and_then(|s| s.template.as_ref()) else {
         return Ok(());
     };
@@ -532,7 +738,7 @@ fn check_identity(sandbox: &DriverSandbox) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::private_dir;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -574,7 +780,7 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&target);
     }
-    fn fake_config(
+    pub fn fake_config(
         name: &str,
     ) -> Result<(super::Config, std::path::PathBuf), Box<dyn std::error::Error>> {
         let dir = scratch(name);
@@ -582,17 +788,42 @@ mod tests {
         let helper = dir.join("helper.py");
         std::fs::write(
             &helper,
-            r#"
+            r"
 import json, pathlib, sys
 req = json.load(sys.stdin)
 root = pathlib.Path(__file__).parent
 with (root / 'calls.jsonl').open('a') as f:
     f.write(json.dumps({'op': sys.argv[1], **req}) + '\n')
-if req.get('sandboxId') == 'unreachable':
+import os, time
+op = sys.argv[1]
+if req.get('sandboxId', '').startswith('gone'):
+    print(json.dumps({'ok': True, 'killed': False}))
+elif req.get('sandboxId') == 'unreachable':
     print(json.dumps({'ok': False, 'error': 'injected API failure'}))
+elif req.get('sandboxId') == 'stalled':
+    time.sleep(3)
+    print(json.dumps({'ok': True, 'killed': True}))
+elif op == 'create' and req['template'] == 'lost':
+    print(json.dumps({'ok': False, 'error': 'reply lost after allocation'}))
+elif op == 'create':
+    if req['template'] == 'slow':
+        time.sleep(1)
+    sid = req['template'] + '-vm'
+    print(json.dumps({'ok': True, 'sandboxId': sid, 'trafficAccessToken': 't', 'host9000': 'h',
+                      'allowInternetAccess': req.get('allowInternetAccess', False)}))
+elif op == 'list':
+    if (root / 'list-fails').exists():
+        print(json.dumps({'ok': False, 'error': 'list unavailable'}))
+    else:
+        listed = root / 'listed.json'
+        print(json.dumps({'ok': True, 'sandboxes': json.loads(listed.read_text()) if listed.exists() else []}))
+elif op == 'run' and req.get('cmd') == 'sleep':
+    (root / 'run.pid').write_text(str(os.getpid()))
+    time.sleep(30)
+    print(json.dumps({'ok': True, 'exitCode': 0, 'stdout': '', 'stderr': ''}))
 else:
     print(json.dumps({'ok': True, 'killed': True}))
-"#,
+",
         )?;
         let cfg = super::Config {
             template: "worker".into(),
@@ -604,11 +835,18 @@ else:
             gateway_tunnel: dir.join("gateway.json"),
             gateway_endpoint: "https://localhost:17670".into(),
             gateway_ca: dir.join("ca"),
-            gateway_cert: dir.join("cert"),
-            gateway_key: dir.join("key"),
             owner: "test-owner".into(),
         };
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn tunnel_rules_allow_only_the_control_socket() {
+        let rules = super::tunnel_rules("abc123");
+        assert!(rules.contains("!PathPrefix '^abc123$'"));
+        assert!(rules.contains("protocol: [Unix]"));
+        assert!(rules.contains(r"unix_path: '^/\.openshell/channel/control/control\.sock$'"));
+        assert!(!rules.contains("!Tunnel"));
     }
 
     #[tokio::test]
@@ -623,6 +861,221 @@ else:
         let calls = std::fs::read_to_string(dir.join("calls.jsonl"))?;
         assert_eq!(calls.lines().count(), 2);
         assert!(calls.contains("worker") && calls.contains("unreachable"));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn kills(dir: &std::path::Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Ok(std::fs::read_to_string(dir.join("calls.jsonl"))?
+            .lines()
+            .filter(|l| l.contains(r#""op": "kill""#))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn cancel_during_provisioning_kills_both_vms_promptly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (cfg, dir) = fake_config("cancel-provision")?;
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let creating = tokio::spawn(async move {
+            let slow = async {
+                tokio::time::sleep(std::time::Duration::from_mins(1)).await;
+                Ok(())
+            };
+            super::run_or_roll_back(&cfg, &["supervisor-vm", "worker-vm"], cancel_rx, slow).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel.send_replace(true);
+        let error = creating.await?.err().ok_or("cancelled create must fail")?;
+        assert!(error.message.contains("cancelled"));
+        assert!(error.leaked_boxes.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let kills = kills(&dir)?;
+        assert_eq!(kills.len(), 2);
+        assert!(kills.iter().any(|k| k.contains("supervisor-vm")));
+        assert!(kills.iter().any(|k| k.contains("worker-vm")));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn calls(dir: &std::path::Path, op: &str) -> usize {
+        std::fs::read_to_string(dir.join("calls.jsonl"))
+            .map_or(0, |c| c.matches(&format!(r#""op": "{op}""#)).count())
+    }
+
+    #[tokio::test]
+    async fn an_already_cancelled_create_allocates_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (cfg, dir) = fake_config("cancel-first")?;
+        let (_cancel, cancel_rx) = tokio::sync::watch::channel(true);
+        let allocations = super::Allocations::default();
+        let error = super::allocate_pair(
+            &cfg,
+            "sbx",
+            [serde_json::json!({}), serde_json::json!({})],
+            cancel_rx,
+            &allocations,
+        )
+        .await
+        .err()
+        .ok_or("cancelled allocation must fail")?;
+        assert!(error.message.contains("cancelled"));
+        assert_eq!(calls(&dir, "create"), 0);
+        assert!(allocations.snapshot().is_empty());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_an_outstanding_create_rolls_that_vm_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut cfg, dir) = fake_config("cancel-outstanding")?;
+        cfg.template = "slow".into();
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let allocations = super::Allocations::default();
+        let recorded = allocations.clone();
+        let creating = tokio::spawn(async move {
+            super::allocate_pair(
+                &cfg,
+                "sbx",
+                [serde_json::json!({}), serde_json::json!({})],
+                cancel_rx,
+                &allocations,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        cancel.send_replace(true);
+        let error = creating
+            .await?
+            .err()
+            .ok_or("cancelled allocation must fail")?;
+        assert!(error.message.contains("cancelled"));
+        assert_eq!(calls(&dir, "create"), 1);
+        assert_eq!(recorded.snapshot(), vec!["slow-vm"]);
+        assert_eq!(error.removed, 1);
+        assert!(kills(&dir)?.iter().any(|k| k.contains("slow-vm")));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_create_reply_is_swept_by_tag() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut cfg, dir) = fake_config("lost-reply")?;
+        cfg.template = "lost".into();
+        std::fs::write(dir.join("listed.json"), r#"[{"sandboxId": "lost-vm"}]"#)?;
+        let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let error = super::allocate_pair(
+            &cfg,
+            "sbx",
+            [serde_json::json!({}), serde_json::json!({})],
+            cancel_rx,
+            &super::Allocations::default(),
+        )
+        .await
+        .err()
+        .ok_or("a failed create must fail")?;
+        assert!(error.message.contains("reply lost"));
+        assert!(error.sweep_pending);
+        assert_eq!(error.removed, 1);
+        let log = std::fs::read_to_string(dir.join("calls.jsonl"))?;
+        assert!(log.contains(r#""openshell.ai/sandbox-id": "sbx""#));
+        assert!(kills(&dir)?.iter().any(|k| k.contains("lost-vm")));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_sweep_stays_pending_when_the_lookup_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut cfg, dir) = fake_config("lost-reply-no-list")?;
+        cfg.template = "lost".into();
+        std::fs::write(dir.join("list-fails"), "")?;
+        let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let error = super::allocate_pair(
+            &cfg,
+            "sbx",
+            [serde_json::json!({}), serde_json::json!({})],
+            cancel_rx,
+            &super::Allocations::default(),
+        )
+        .await
+        .err()
+        .ok_or("a failed create must fail")?;
+        assert!(error.sweep_pending);
+        std::fs::remove_file(dir.join("list-fails"))?;
+        assert!(
+            super::retry_cleanup(&cfg, &super::sweep_key("sbx"))
+                .await
+                .is_ok()
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_helper_call_kills_its_process() -> Result<(), Box<dyn std::error::Error>> {
+        let (cfg, dir) = fake_config("kill-on-drop")?;
+        let e2b = cfg.e2b.clone();
+        let call = tokio::spawn(async move { e2b.run("vm", "sleep", "root").await });
+        let pid_file = dir.join("run.pid");
+        for _ in 0..50 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+        call.abort();
+        let mut alive = true;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // SAFETY: signal 0 only checks that the process exists.
+            alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+        }
+        assert!(
+            !alive,
+            "helper process {pid} kept running after its call was cancelled"
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uncancelled_provisioning_kills_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let (cfg, dir) = fake_config("no-cancel")?;
+        let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        super::run_or_roll_back(&cfg, &["supervisor-vm", "worker-vm"], cancel_rx, async {
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.message)?;
+        assert!(!dir.join("calls.jsonl").exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rollback_kills_all_vms_at_once() -> Result<(), Box<dyn std::error::Error>> {
+        let (cfg, dir) = fake_config("rollback-parallel")?;
+        let rolling_back = tokio::spawn(async move {
+            super::rollback(&cfg, "cancelled".into(), &["stalled", "worker-vm"]).await
+        });
+        let mut worker_killed = false;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if kills(&dir).is_ok_and(|k| k.iter().any(|l| l.contains("worker-vm"))) {
+                worker_killed = true;
+                break;
+            }
+        }
+        assert!(worker_killed && !rolling_back.is_finished());
+        assert!(rolling_back.await?.leaked_boxes.is_empty());
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
