@@ -122,7 +122,8 @@ async fn main() -> Result<()> {
                 tracing::warn!("shutdown cleanup timed out; some E2B boxes may remain until their timeout");
             }
             drop(cleanup); // remove the socket file before exiting
-            std::process::exit(0);
+            // Returning drops the runtime and stops helpers still owned by its tasks.
+            Ok(())
         }
     }
 }
@@ -130,8 +131,25 @@ async fn main() -> Result<()> {
 /// Kill both members of every task pair this driver owns.
 /// State is in memory only, so boxes left behind would be orphans.
 async fn shutdown(shared: service::Shared) {
+    // Existing connections can still issue creates. Close admission before taking the snapshot.
+    let in_flight: Vec<_> = {
+        let pending = shared.pending.lock().await;
+        shared
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        pending
+            .values()
+            .map(service::PendingCreate::cancel)
+            .collect()
+    };
     let running: Vec<_> = shared.sandboxes.lock().await.drain().collect();
-    let leaked: Vec<_> = shared.leaked.lock().await.drain().collect();
+    let leaked: Vec<_> = shared
+        .leaked
+        .lock()
+        .await
+        .drain()
+        .map(|(vm, _)| vm)
+        .collect();
     let mut kills = Vec::new();
     for (_, sandbox) in running {
         for id in [sandbox.supervisor_id, sandbox.e2b_id] {
@@ -139,12 +157,19 @@ async fn shutdown(shared: service::Shared) {
             kills.push(tokio::spawn(async move { e2b.kill(&id).await }));
         }
     }
-    for box_id in leaked {
-        let e2b = shared.cfg.e2b.clone();
-        kills.push(tokio::spawn(async move { e2b.kill(&box_id).await }));
+    for key in leaked {
+        let cfg = shared.cfg.clone();
+        kills.push(tokio::spawn(async move {
+            lifecycle::retry_cleanup(&cfg, &key).await
+        }));
     }
     for kill in kills {
         let _ = kill.await;
+    }
+    for done in in_flight {
+        if let Err(error) = service::wait_cancelled(done).await {
+            tracing::warn!(%error, "a cancelled create left VMs behind");
+        }
     }
 }
 

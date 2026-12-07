@@ -118,6 +118,75 @@ The left pane runs `studio create`, `studio fence`, `studio policy`, `studio req
 
 The recorder requires VHS, tmux, gum, FFmpeg and the Menlo font. It connects the gateway automatically, records the real commands, and accelerates the capture into a 45-second 1080p MP4. Export requires 14 live assertions plus GET-allow and POST-deny records from the supervisor feed. The full-speed capture, assertion report and source audit events are saved under `dist/studio/`. Detach with Ctrl-B, D to close the interactive studio; the launcher cleans up its task pair and any laptop tunnel it started. The shared control VM remains available. No other task pairs are removed.
 
+## Personal agent: OpenClaw under OpenShell
+
+[OpenClaw](https://openclaw.ai) runs as the agent in worker B. It never holds the Anthropic key, and it reaches only the hosts you allow.
+
+```bash
+npm run template:workload:openclaw   # once: worker template with OpenClaw preinstalled
+RESTART=1 OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-openclaw npm run connect   # terminal 1
+npm run openclaw -- run              # terminal 2: scripted demo with checks, then cleanup
+npm run demo:record:openclaw         # live run → media/openclaw-demo.mp4 (+ 720p copy)
+```
+
+The scripted demo has three acts:
+
+1. **No access.** The user asks for the top Hacker News story. The policy has no rule for that host, so OpenShell denies OpenClaw's request.
+2. **Live grant.** `allow news.ycombinator.com` adds a read-only (GET) rule for OpenClaw's Node binary with `policy set`. The sandbox keeps running. The same question now gets an answer.
+3. **Blocked upload.** The user asks the agent to post a note to a team webhook with curl. Nobody allowed that host, so OpenShell denies it. The agent often reports a network error. The audit log shows what actually happened.
+
+Every step is also a separate command: `setup`, `web`, `ask "<message>"`, `ask webhook`, `allow <host>`, `audit`, `check`, `cleanup`.
+
+**Web chat.** `npm run openclaw -- web` starts OpenClaw's own web UI (the Control UI of `openclaw gateway`) on loopback port 18789 inside the agent VM. `openshell forward service` carries it to `http://127.0.0.1:18789` on the laptop over the gateway channel, so the VM has no public port. The URL with its session token (valid until the sandbox is deleted) is in `dist/openclaw-demo/web.json`. The video uses this UI for the agent and the terminal for the operator.
+
+**Video.** `media/openclaw/record.ts` records the terminal scenes with VHS and the web-chat scenes as Chrome screencast frames, with wall-clock marks around every wait. `media/openclaw/compose.ts` speeds up the waits (with a badge), adds a caption per scene, crossfades and adds an end card. The recorder refuses to export unless the audit log shows all three outcomes. It needs VHS, FFmpeg and Google Chrome.
+
+How the key stays out of the VM: `.env` provides `ANTHROPIC_API_KEY` to an OpenShell provider on the gateway (profile `providers/openclaw-anthropic.yaml`). Inside the sandbox, the variable holds an `openshell:resolve:…` placeholder. Supervisor A substitutes the real key only on requests to `api.anthropic.com` from OpenClaw's Node binary.
+
+Template notes (`templates/workload-openclaw.ts`):
+
+- OpenClaw is installed in `/usr/lib/openclaw`. The default Landlock policy blocks `/opt`. In the E2B base image, `/usr/local` is world-writable, and OpenClaw refuses to load plugins from world-writable paths.
+- `/etc/openclaw/openclaw.json` allows web fetch to OpenShell's synthetic DNS range (198.18.0.0/15). Without this, OpenClaw's SSRF guard blocks every allowed host.
+- The `openclaw` wrapper sets `SQLITE_TMPDIR=/tmp`, because Landlock blocks `/var/tmp`.
+- OpenShell matches a binary rule against the process and its ancestors. A `curl` started by OpenClaw's exec tool therefore gets OpenClaw's grants. The read-only rule (GET, HEAD and OPTIONS) is what stops it from writing.
+
+The driver reads `OPENSHELL_WORKLOAD_TEMPLATE` when it starts, and `npm run connect` reuses a running driver. `RESTART=1` restarts it with the template you name, so keep it when you switch between demos. A driver restart removes the sandboxes it is running, so finish other work on that gateway first. Recording (`demo:record:*`) needs Google Chrome at its macOS path for the overlays.
+
+## Coding-agent fleet: Claude Code, OpenCode and Codex under OpenShell
+
+A manager on your laptop starts three coding agents in parallel, one bug each, in their own OpenShell sandboxes: Claude Code, OpenCode and Codex. Each worker is a supervisor VM and an agent VM. Claude Code and OpenCode use the same Anthropic key, through separate providers.
+
+```bash
+npm run template:workload:agents   # once: E2B's claude template + Codex 0.169.0 + OpenCode 2.3.0 (pinned, SHA-256 verified)
+RESTART=1 OPENSHELL_WORKLOAD_TEMPLATE=openshell-workload-agents npm run connect   # terminal 1
+npm run agents                     # terminal 2: 3 workers, graded, then cleanup
+npm run demo:record:agents         # live run → media/agents-demo.mp4 (+ 720p copy)
+```
+
+`.env` needs `E2B_API_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Without the OpenAI key, worker 3 runs Claude Code instead of Codex.
+
+What the run shows:
+
+- **Keys stay outside.** Each worker gets one provider (`providers/fleet-claude-code.yaml`, `fleet-opencode.yaml` or `fleet-codex.yaml`). A profile names the binary that may use the key, so Claude Code and OpenCode share the Anthropic key through two profiles. Inside the VM the key is an `openshell:resolve:…` placeholder. Supervisor A adds the real key only to requests to that agent's API host from that agent's binary or a program it starts.
+- **Nothing else is reachable.** No rule allows any other host. A live run on 2026-11-27 recorded these denials: Claude Code's Datadog telemetry and updater, and Codex's calls to `github.com`, `api.github.com` and `chatgpt.com`.
+- **The key reaches more than inference.** Besides `POST /v1/messages`, Claude Code used its key on about ten other `api.anthropic.com` routes (settings, metrics, event logging). The run lists them, because the provider grants the whole host.
+- **The manager does not trust the agents.** Only the assigned source file leaves the worker, as a regular file of at most 256 KiB. The original test runs against it in a fresh E2B sandbox with no internet and no keys. Changes to `test/` are reported.
+
+`fixtures/fleet-repo` is a tiny library with three real bugs and failing tests. Each run writes `dist/agents/agents-<id>.json` with each agent's exit status, the grade, the requests on the model host and every denial. `dist/agents/live/<n>.log` has one line per agent step; the video shows those logs.
+
+Notes on OpenCode under OpenShell:
+
+- `opencode run --standalone` runs in one process; without it, a background `opencode serve` can be left holding OpenCode's state.
+- Edits and shell commands are pre-approved through `OPENCODE_CONFIG_CONTENT`, and OpenCode's update check and model catalog download are turned off (OpenShell denies those hosts anyway).
+- Inside OpenShell it made only inference calls (`POST /v1/messages`) in our runs.
+
+Notes on Codex under OpenShell:
+
+- OpenShell sets the placeholder only under the variable the key came from (`OPENAI_API_KEY`), and Codex does not read that variable without a login. `scripts/agents.ts` gives Codex a model provider with `env_key = "OPENAI_API_KEY"` instead.
+- That provider sets `supports_websockets = false`. OpenShell's REST rule refuses the WebSocket upgrade Codex tries first.
+- Codex runs its shell tool through `codex-code-mode-host`, a separate release binary. The template installs it next to `codex`.
+- Codex runs with `--dangerously-bypass-approvals-and-sandbox`, because OpenShell is the sandbox.
+
 ## Build and test
 
 ```bash
@@ -162,7 +231,7 @@ The worker keeps OpenShell's Landlock, seccomp, namespace and executable-identit
 ## Demo limitations and production work
 
 - **Landlock ABI v2 patch:** the worker kernel is Linux 6.1. The default build patches OpenShell to accept ABI v2, which does not protect read-only files against truncate. This is not full OpenShell filesystem-policy equivalence. The stock build (`OPENSHELL_LANDLOCK_ABI2=0`) needs Linux 6.2 or newer.
-- **Control-plane persistence:** driver inventory is in memory. Restarting the driver reaps its metadata-tagged task VMs instead of adopting them; the gateway then prunes the missing sandboxes on its next reconcile (records older than about five minutes). A gateway-only restart keeps running sandboxes: the driver reports them again. Stop/start and suspend/resume (`SuspendSandbox`, E2B pause) are not implemented yet, so the driver tells the gateway not to stop and start sandboxes across its own restarts (`gateway_manages_lifecycle = false`).
+- **Control-plane persistence:** driver inventory is in memory. Restarting the driver reaps its metadata-tagged task VMs instead of adopting them; the gateway then prunes the missing sandboxes on its next reconcile (records older than about five minutes). A gateway-only restart keeps running sandboxes: the driver reports them again. Stop/start and suspend/resume (`SuspendSandbox`, E2B pause) are not implemented yet, so the driver tells the gateway not to stop and start sandboxes across its own restarts (`gateway_manages_lifecycle = false`). On SIGTERM the driver refuses new creates, cancels creates in flight, and rolls their VMs back within its 15-second budget. An E2B create call that is still waiting for its VM id is not abandoned; if it outlasts the budget, that VM stays until its TTL or the next driver start. When an E2B create call fails, E2B may still be creating the VM, so the driver keeps sweeping for VMs tagged with that sandbox for three minutes; until then a delete answers "retry" and a new create with the same id is refused.
 - **Isolation backends:** the driver uses the stock OpenShell runtime and rejects an operator-selected external isolation backend.
 - **Lifetimes:** task VMs and the demo control VM have a one-hour TTL. Create a fresh control plane shortly before presenting.
 - **Network transport:** WSS through E2B's ingress proxy adds hops. Private sandbox-to-sandbox transport and narrower supervisor egress are future improvements. The external worker fence is configured at create time; the fence evidence records this configuration rather than a platform-signed attestation.
